@@ -1,0 +1,364 @@
+import os
+import uuid
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from typing import List, Literal
+
+from fastapi import FastAPI, Depends, HTTPException, File, UploadFile, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+from fastapi.responses import FileResponse
+from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
+from livekit import api
+from pydantic import BaseModel, Field, field_validator
+import aiohttp
+import time
+from urllib.parse import urlparse
+
+# Import our local modules (ensure database.py, models.py, auth.py are in the same folder)
+import config  # Load backend/.env before importing modules that read configuration.
+import models, auth
+from database import engine, get_db
+
+# Apply versioned migrations with python migrate.py before serving.
+
+app = FastAPI(title="AI Vision Assistant API")
+
+# Allow CORS for React Dashboard
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=os.getenv("DASHBOARD_ORIGINS", "http://localhost:5173").split(","), # In production, restrict this to your dashboard URL
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Private media only. Member 2 owns storage and migrations; see shared/api-contracts.md.
+FRAME_STORAGE_ROOT = Path(os.environ.get("FRAME_STORAGE_ROOT", "stored_frames")).resolve()
+LIVEKIT_URL = os.getenv("LIVEKIT_URL")
+LIVEKIT_API_KEY = os.getenv("LIVEKIT_API_KEY")
+LIVEKIT_API_SECRET = os.getenv("LIVEKIT_API_SECRET")
+
+
+def require_livekit():
+    if not all((LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET)):
+        raise HTTPException(503, "LiveKit server configuration is missing")
+
+
+def owned_session(session_id, user_id, db):
+    session = db.query(models.CameraSession).filter(
+        models.CameraSession.id == session_id,
+        models.CameraSession.user_id == user_id,
+    ).first()
+    if session is None:
+        raise HTTPException(404, "Session not found")
+    return session
+
+
+def utc(value):
+    return value.replace(tzinfo=timezone.utc).isoformat() if value else None
+
+
+def session_payload(session):
+    return {"id": session.id, "user_id": session.user_id,
+            "status": session.status, "livekit_room_name": session.livekit_room_name,
+            "started_at": utc(session.started_at), "ended_at": utc(session.ended_at)}
+
+
+class Registration(BaseModel):
+    username: str = Field(min_length=1, max_length=80, pattern=r"^[a-zA-Z0-9_.-]+$")
+    password: str = Field(min_length=8, max_length=72)
+    role: Literal['camera_user', 'family_member'] = 'camera_user'
+
+    @field_validator('username', mode='before')
+    @classmethod
+    def trim_username(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator('password')
+    @classmethod
+    def password_bytes(cls, value):
+        if len(value.encode('utf-8')) > 72:
+            raise ValueError('Password must be at most 72 UTF-8 bytes')
+        return value
+
+
+def account(user_id, db):
+    user = db.get(models.User, user_id)
+    if user is None:
+        raise HTTPException(401, "Account no longer exists")
+    return user
+
+
+def can_view(camera_id, requester, db):
+    user = account(requester, db)
+    if camera_id == requester:
+        return True
+    return user.role == "family_member" and db.query(models.FamilyLink).filter_by(
+        camera_user_id=camera_id, family_user_id=requester, status="approved").with_for_update().first() is not None
+
+
+def viewable_session(session_id, requester, db):
+    session = db.query(models.CameraSession).filter_by(id=session_id).with_for_update().first()
+    if session is None or not can_view(session.user_id, requester, db):
+        raise HTTPException(404, "Session not found")
+    return session
+
+
+async def disconnect_viewers(session, db, user_filter=None, publisher=False):
+    # Persist denial first. A failed server call is reported and can be retried.
+    query = db.query(models.ViewerGrant).filter_by(session_id=session.id)
+    if user_filter is not None:
+        query = query.filter_by(user_id=user_filter)
+    grants = query.all()
+    for grant in grants:
+        grant.revoked = True
+    db.commit()
+    if not grants and not publisher:
+        return
+    require_livekit()
+    client = api.LiveKitAPI(LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET,
+                           timeout=aiohttp.ClientTimeout(total=10))
+    failures = False
+    try:
+        identities = [grant.identity for grant in grants] + ([session.user_id] if publisher else [])
+        for identity in identities:
+            try:
+                await client.room.remove_participant(api.RoomParticipantIdentity(
+                    room=session.livekit_room_name, identity=identity, revoke_token_ts=int(time.time()) + 1))
+            except api.TwirpError as exc:
+                if exc.code != "not_found":
+                    failures = True
+            except Exception:
+                failures = True
+        if failures:
+            raise RuntimeError("Participant removal incomplete")
+    except Exception:
+        raise HTTPException(503, "Viewing denied; LiveKit disconnect failed. Retry this action.")
+    finally:
+        await client.aclose()
+
+
+# --- AUTHENTICATION ---
+@app.post("/api/register")
+def register(user_data: "Registration", db: Session = Depends(get_db)):
+    if db.query(models.User).filter(models.User.username == user_data.username).first():
+        raise HTTPException(status_code=400, detail="Username already registered")
+    
+    new_user = models.User(
+        id=f"user_{uuid.uuid4().hex}",
+        username=user_data.username,
+        hashed_password=auth.get_password_hash(user_data.password),
+        role=user_data.role
+    )
+    db.add(new_user)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, 'Username already registered')
+    return {"message": "User created successfully"}
+
+@app.post("/api/login")
+def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    user = db.query(models.User).filter(models.User.username == form_data.username.strip()).first()
+    if not user or not auth.verify_password(form_data.password, user.hashed_password):
+        raise HTTPException(status_code=401, detail="Incorrect username or password")
+    
+    access_token = auth.create_access_token(data={"sub": user.id, "role": user.role})
+    return {
+        "access_token": access_token, 
+        "token_type": "bearer", 
+        "user_id": user.id, 
+        "role": user.role
+    }
+
+# --- SESSIONS (MOBILE) ---
+@app.post("/api/sessions")
+def create_session(user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+    if account(user_id, db).role != "camera_user":
+        raise HTTPException(403, "Camera account required")
+    session_id = f"sess_{uuid.uuid4().hex[:8]}"
+    room_name = f"room_{session_id}"
+    
+    new_session = models.CameraSession(
+        id=session_id,
+        user_id=user_id,
+        livekit_room_name=room_name,
+        status="active"
+    )
+    db.add(new_session)
+    db.commit()
+    db.refresh(new_session)
+    return session_payload(new_session)
+
+@app.post("/api/sessions/{session_id}/token")
+def get_publisher_token(session_id: str, user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+    session = owned_session(session_id, user_id, db)
+    if session.status != "active":
+        raise HTTPException(409, "Session is stopped")
+    require_livekit()
+
+    token = api.AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET) \
+        .with_identity(user_id) \
+        .with_ttl(timedelta(minutes=5)) \
+        .with_grants(api.VideoGrants(room_join=True, room=session.livekit_room_name, can_publish=True, can_subscribe=False, can_publish_data=False, can_publish_sources=["camera"])) \
+        .to_jwt()
+        
+    return {"token": token, "url": LIVEKIT_URL, "room_name": session.livekit_room_name}
+
+@app.post("/api/sessions/{session_id}/stop")
+async def stop_session(session_id: str, user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+    session = owned_session(session_id, user_id, db)
+    if session.status != "stopped":
+        session.status = "stopped"
+        session.ended_at = datetime.utcnow()
+        db.commit()
+    await disconnect_viewers(session, db, publisher=True)
+    return session_payload(session)
+
+
+@app.get("/api/sessions/{session_id}/status")
+def session_status(session_id: str, user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+    session = viewable_session(session_id, user_id, db)
+    frames = db.query(models.Frame).filter(models.Frame.session_id == session.id)
+    latest = frames.order_by(models.Frame.captured_at.desc()).first()
+    return {**session_payload(session), "streaming_active": None,
+            "receiver_state": "unavailable", "saved_frame_count": frames.count(),
+            "last_frame_at": utc(latest.captured_at) if latest else None}
+
+
+# --- DASHBOARD & VIEWER ---
+@app.get("/api/me/linked-users")
+def get_linked_users(user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+    account(user_id, db)
+    links = db.query(models.FamilyLink).filter_by(family_user_id=user_id, status="approved").all()
+    ids = [link.camera_user_id for link in links] + [user_id]
+    users = db.query(models.User).filter(models.User.id.in_(ids), models.User.role == "camera_user").all()
+    return [{"id": u.id, "display_name": u.username, "role": u.role,
+             "has_active_session": db.query(models.CameraSession).filter_by(user_id=u.id, status="active").first() is not None} for u in users]
+
+@app.get("/api/users/{user_id}/active-session")
+def get_active_session(user_id: str, requester: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+    if not can_view(user_id, requester, db):
+        raise HTTPException(403, "Camera user approval required")
+    session = db.query(models.CameraSession).filter(
+        models.CameraSession.user_id == user_id,
+        models.CameraSession.status == "active"
+    ).order_by(models.CameraSession.started_at.desc()).first()
+    
+    if not session:
+        raise HTTPException(status_code=404, detail="No active session")
+    return session_payload(session)
+
+@app.post("/api/sessions/{session_id}/viewer-token")
+def get_viewer_token(session_id: str, user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+    session = viewable_session(session_id, user_id, db)
+    if session.status != "active":
+        raise HTTPException(409, "Session is stopped")
+    require_livekit()
+
+    # Strict cached-token revocation requires LiveKit Cloud's revocation cutoff.
+    if not (urlparse(LIVEKIT_URL).hostname or "").endswith(".livekit.cloud"):
+        raise HTTPException(503, "Family viewing requires LiveKit Cloud token revocation")
+    identity = f"viewer_{uuid.uuid4().hex}"
+    grant = models.ViewerGrant(id=uuid.uuid4().hex, session_id=session.id,
+                               user_id=user_id, identity=identity)
+    db.add(grant)
+    token = api.AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET) \
+        .with_identity(identity) \
+        .with_ttl(timedelta(seconds=60)) \
+        .with_grants(api.VideoGrants(room_join=True, room=session.livekit_room_name, can_subscribe=True, can_publish=False, can_publish_data=False)) \
+        .to_jwt()
+        
+    db.commit()
+    return {"token": token, "url": LIVEKIT_URL, "room_name": session.livekit_room_name}
+
+# No client frame-upload endpoint: the one production path belongs to Member 2's
+# server-side LiveKit receiver. Do not silently accept manual picker uploads.
+@app.get("/api/sessions/{session_id}/frames")
+def get_frames(session_id: str, user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+    viewable_session(session_id, user_id, db)
+    frames = db.query(models.Frame).filter(models.Frame.session_id == session_id).order_by(models.Frame.captured_at.desc()).limit(100).all()
+    return {"frames": [{
+        "id": f.id, "session_id": f.session_id, "captured_at": utc(f.captured_at),
+        "image_url": f"/api/frames/{f.id}/image",
+        "width": None, "height": None,
+    } for f in frames]}
+
+
+@app.get("/api/frames/{frame_id}/image")
+def frame_image(frame_id: str, user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+    frame = db.query(models.Frame).filter(models.Frame.id == frame_id).first()
+    if frame is None:
+        raise HTTPException(404, "Frame not found")
+    viewable_session(frame.session_id, user_id, db)
+    # Existing rows use stored_frames/<id>.jpg. Never trust a DB path outside root.
+    path = Path(frame.image_path).resolve()
+    if not path.is_relative_to(FRAME_STORAGE_ROOT) or not path.is_file():
+        raise HTTPException(404, "Image unavailable")
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
+
+@app.get("/api/me")
+def me(user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+    user = account(user_id, db)
+    return {"user_id": user.id, "username": user.username, "role": user.role}
+
+
+class LinkRequest(BaseModel):
+    camera_username: str
+
+
+@app.post("/api/family-links")
+def request_link(body: LinkRequest, user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+    if account(user_id, db).role != "family_member":
+        raise HTTPException(403, "Family account required")
+    camera = db.query(models.User).filter_by(username=body.camera_username, role="camera_user").first()
+    if camera is None:
+        raise HTTPException(404, "Camera account not found")
+    link = db.query(models.FamilyLink).filter_by(camera_user_id=camera.id, family_user_id=user_id).first()
+    if link is None:
+        link = models.FamilyLink(id=uuid.uuid4().hex, camera_user_id=camera.id, family_user_id=user_id, status="pending")
+        db.add(link)
+    # Revoked consent cannot be re-enabled by the requester. Owner can approve again.
+    db.commit()
+    return link_payload(link, db)
+
+
+def link_payload(link, db):
+    return {"id": link.id, "camera_username": db.get(models.User, link.camera_user_id).username,
+            "family_username": db.get(models.User, link.family_user_id).username, "status": link.status}
+
+
+@app.get("/api/family-links")
+def list_links(user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+    account(user_id, db)
+    links = db.query(models.FamilyLink).filter((models.FamilyLink.camera_user_id == user_id) | (models.FamilyLink.family_user_id == user_id)).all()
+    return [link_payload(link, db) for link in links]
+
+
+@app.post("/api/family-links/{link_id}/{action}")
+async def change_link(link_id: str, action: str, user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+    link = db.query(models.FamilyLink).filter_by(id=link_id).with_for_update().first()
+    if link is None or link.camera_user_id != user_id:
+        raise HTTPException(404, "Link not found")
+    if action not in ("approve", "revoke"):
+        raise HTTPException(404, "Unknown action")
+    link.status = "approved" if action == "approve" else "revoked"
+    link.updated_at = datetime.utcnow()
+    db.commit()
+    if action == "revoke":
+        # Remove every issued identity for this family account, including retries.
+        sessions = db.query(models.CameraSession).filter_by(user_id=user_id).all()
+        for session in sessions:
+            await disconnect_viewers(session, db, user_filter=link.family_user_id)
+    return link_payload(link, db)
+
+@app.post("/api/logout")
+async def logout(user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+    account(user_id, db)
+    sessions = db.query(models.CameraSession).join(models.ViewerGrant).filter(models.ViewerGrant.user_id == user_id).distinct().all()
+    for session in sessions:
+        await disconnect_viewers(session, db, user_filter=user_id)
+    return {"status": "logged_out"}
