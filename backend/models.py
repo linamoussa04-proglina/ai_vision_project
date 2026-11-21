@@ -1,4 +1,4 @@
-from sqlalchemy import UniqueConstraint, Column, String, Integer, Float, Boolean, DateTime, ForeignKey, Text
+from sqlalchemy import UniqueConstraint, Column, String, Integer, Float, Boolean, DateTime, ForeignKey, Text, Index
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from database import Base
@@ -24,11 +24,15 @@ class CameraSession(Base):
 
 class Frame(Base):
     __tablename__ = "frames"
+    __table_args__ = (Index("ix_frames_session_id_captured_at", "session_id", "captured_at"),)
     id = Column(String, primary_key=True, index=True)
     session_id = Column(String, ForeignKey("camera_sessions.id"))
     captured_at = Column(DateTime, default=datetime.utcnow)
     image_path = Column(String) # Local file path
     ocr_text = Column(Text, nullable=True)
+    width = Column(Integer, nullable=True)
+    height = Column(Integer, nullable=True)
+    expires_at = Column(DateTime(timezone=True), nullable=True)
     
     session = relationship("CameraSession", back_populates="frames")
 class FamilyLink(Base):

@@ -68,8 +68,8 @@ class LocalASGIClient:
 
 class StreamingContract(unittest.TestCase):
     def setUp(self):
-        database.Base.metadata.drop_all(database.engine)
-        database.Base.metadata.create_all(database.engine)
+        models.User.metadata.drop_all(database.engine)
+        models.User.metadata.create_all(database.engine)
         main.app.dependency_overrides[main.auth.get_current_user] = lambda: "owner"
         with Session() as db:
             db.add_all([models.User(id="owner", username="camera", role="camera_user"),
@@ -243,14 +243,35 @@ class StreamingContract(unittest.TestCase):
 
     def test_migrations_are_versioned_and_repeatable(self):
         import migrate
-        isolated = create_engine("sqlite://")
-        migrate.upgrade(isolated)
-        migrate.upgrade(isolated)
         from sqlalchemy import inspect, text
-        self.assertIn('family_links', inspect(isolated).get_table_names())
-        with isolated.connect() as connection:
-            self.assertEqual(connection.execute(text('SELECT COUNT(*) FROM schema_revisions')).scalar(), 2)
-        isolated.dispose()
+
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                isolated = create_engine("sqlite://")
+                self.addCleanup(isolated.dispose)
+                if legacy:
+                    with isolated.begin() as connection:
+                        connection.execute(text(
+                            "CREATE TABLE frames (id VARCHAR PRIMARY KEY, "
+                            "session_id VARCHAR REFERENCES camera_sessions(id), "
+                            "captured_at DATETIME, image_path VARCHAR, ocr_text TEXT)"
+                        ))
+                    with patch.object(migrate, "REVISIONS", migrate.REVISIONS[:2]):
+                        migrate.upgrade(isolated)
+
+                migrate.upgrade(isolated)
+                migrate.upgrade(isolated)
+
+                schema = inspect(isolated)
+                self.assertIn("family_links", schema.get_table_names())
+                columns = {column["name"]: column for column in schema.get_columns("frames")}
+                for name in ("width", "height", "expires_at"):
+                    self.assertTrue(columns[name]["nullable"], name)
+                indexes = {index["name"]: index["column_names"] for index in schema.get_indexes("frames")}
+                self.assertEqual(indexes["ix_frames_session_id_captured_at"], ["session_id", "captured_at"])
+                with isolated.connect() as connection:
+                    revisions = connection.execute(text("SELECT version FROM schema_revisions")).scalars().all()
+                self.assertCountEqual(revisions, ["001_existing_baseline", "002_family_consent", "003_frame_metadata"])
 
     def test_family_denied_for_stopped_session_and_logout_removes_viewer(self):
         session = self.create()
