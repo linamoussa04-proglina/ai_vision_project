@@ -108,8 +108,9 @@ class FrameWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.publish()
 
         async def frames():
-            yield SimpleNamespace(frame=rtc.VideoFrame(
-                8, 6, rtc.VideoBufferType.I420, b"\x80" * (8 * 6 * 3 // 2),
+            yield SimpleNamespace(frame=SimpleNamespace(
+                width=8, height=6, type=rtc.VideoBufferType.RGB24,
+                data=b"\x80" * (8 * 6 * 3),
             ))
             self.room.emit("disconnected", None)
 

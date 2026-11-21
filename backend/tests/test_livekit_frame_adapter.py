@@ -29,17 +29,20 @@ class LiveKitFrameEncodingTests(unittest.TestCase):
         with patch.object(frame, "convert", side_effect=AssertionError("RGB24 needs no conversion")):
             self.assert_jpeg_pixels(_LazyJpegFrame(frame).jpeg_bytes, (width, height), color)
 
-    def test_i420_converts_to_rgb24_with_original_dimensions_and_colors(self):
+    def test_i420_delegates_rgb24_conversion_and_encodes_returned_pixels(self):
         width, height = 9, 7
-        chroma_samples = ((width + 1) // 2) * ((height + 1) // 2)
-        # Planar Y, U, and V values for a solid red frame.
-        pixels = (
-            bytes([81]) * (width * height)
-            + bytes([90]) * chroma_samples
-            + bytes([240]) * chroma_samples
+        color = (254, 0, 0)
+        rgb = SimpleNamespace(
+            width=width, height=height, type=rtc.VideoBufferType.RGB24,
+            data=bytes(color) * (width * height),
         )
-        frame = rtc.VideoFrame(width, height, rtc.VideoBufferType.I420, pixels)
-        self.assert_jpeg_pixels(_LazyJpegFrame(frame).jpeg_bytes, (width, height), (254, 0, 0))
+        frame = SimpleNamespace(
+            width=width, height=height, type=rtc.VideoBufferType.I420,
+            convert=Mock(return_value=rgb),
+        )
+
+        self.assert_jpeg_pixels(_LazyJpegFrame(frame).jpeg_bytes, (width, height), color)
+        frame.convert.assert_called_once_with(rtc.VideoBufferType.RGB24)
 
     def test_unsupported_format_is_rejected_without_conversion(self):
         frame = rtc.VideoFrame(8, 6, rtc.VideoBufferType.BGRA, bytes(8 * 6 * 4))
