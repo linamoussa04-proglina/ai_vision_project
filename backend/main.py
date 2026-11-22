@@ -1,5 +1,7 @@
 import os
 import uuid
+from contextlib import asynccontextmanager, contextmanager
+from itertools import islice
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import List, Literal
@@ -8,11 +10,13 @@ from fastapi import FastAPI, Depends, HTTPException, File, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from fastapi.responses import FileResponse
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from livekit import api
 from pydantic import BaseModel, Field, field_validator
 import aiohttp
+from anyio import AsyncFile
 import time
 from urllib.parse import urlparse
 
@@ -20,6 +24,7 @@ from urllib.parse import urlparse
 import config  # Load backend/.env before importing modules that read configuration.
 import models, auth
 from database import engine, get_db
+from frame_access import available_frame_path, open_private_jpeg
 
 # Apply versioned migrations with python migrate.py before serving.
 
@@ -222,11 +227,16 @@ async def stop_session(session_id: str, user_id: str = Depends(auth.get_current_
 @app.get("/api/sessions/{session_id}/status")
 def session_status(session_id: str, user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
     session = viewable_session(session_id, user_id, db)
-    frames = db.query(models.Frame).filter(models.Frame.session_id == session.id)
-    latest = frames.order_by(models.Frame.captured_at.desc()).first()
+    now = datetime.now(timezone.utc)
+    count = 0
+    latest = None
+    with available_session_frames(db, session.id, now) as frames:
+        for count, frame in enumerate(frames, start=1):
+            if count == 1:
+                latest = frame.captured_at
     return {**session_payload(session), "streaming_active": None,
-            "receiver_state": "unavailable", "saved_frame_count": frames.count(),
-            "last_frame_at": utc(latest.captured_at) if latest else None}
+            "receiver_state": "unavailable", "saved_frame_count": count,
+            "last_frame_at": utc(latest)}
 
 
 # --- DASHBOARD & VIEWER ---
@@ -275,17 +285,59 @@ def get_viewer_token(session_id: str, user_id: str = Depends(auth.get_current_us
     db.commit()
     return {"token": token, "url": LIVEKIT_URL, "room_name": session.livekit_room_name}
 
+def frame_path(frame, now):
+    return available_frame_path(
+        storage_root=FRAME_STORAGE_ROOT, storage_key=frame.image_path,
+        expires_at=frame.expires_at, clock=lambda: now,
+    )
+
+
+@contextmanager
+def available_session_frames(db, session_id, now):
+    frame = models.Frame
+    statement = select(
+        frame.id, frame.session_id, frame.captured_at, frame.image_path,
+        frame.expires_at, frame.width, frame.height,
+    ).where(
+        frame.session_id == session_id, frame.expires_at > now,
+    ).order_by(frame.captured_at.desc().nulls_last(), frame.id.desc())
+    with db.execute(statement.execution_options(yield_per=100)) as rows:
+        yield (row for row in rows if frame_path(row, now) is not None)
+
+
+class _OpenedFrameResponse(FileResponse):
+    """Use Starlette's range handling with the same verified file throughout."""
+
+    async def __call__(self, scope, receive, send):
+        try:
+            file, self.stat_result = open_private_jpeg(self.path)
+        except (OSError, ValueError):
+            raise HTTPException(404, "Image unavailable") from None
+        with file:
+            self.set_stat_headers(self.stat_result)
+            self._file = AsyncFile(file)
+            # Path-based sendfile would have the server reopen the path.
+            extensions = dict(scope.get("extensions", {}))
+            extensions.pop("http.response.pathsend", None)
+            await super().__call__({**scope, "extensions": extensions}, receive, send)
+
+    @asynccontextmanager
+    async def _open_file(self):
+        yield self._file
+
+
 # No client frame-upload endpoint: the one production path belongs to Member 2's
 # server-side LiveKit receiver. Do not silently accept manual picker uploads.
 @app.get("/api/sessions/{session_id}/frames")
 def get_frames(session_id: str, user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
     viewable_session(session_id, user_id, db)
-    frames = db.query(models.Frame).filter(models.Frame.session_id == session_id).order_by(models.Frame.captured_at.desc()).limit(100).all()
-    return {"frames": [{
-        "id": f.id, "session_id": f.session_id, "captured_at": utc(f.captured_at),
-        "image_url": f"/api/frames/{f.id}/image",
-        "width": None, "height": None,
-    } for f in frames]}
+    now = datetime.now(timezone.utc)
+    with available_session_frames(db, session_id, now) as frames:
+        return {"frames": [{
+            "id": f.id, "session_id": f.session_id, "captured_at": utc(f.captured_at),
+            "image_url": f"/api/frames/{f.id}/image",
+            "width": f.width, "height": f.height,
+        } for f in islice(frames, 100)]}
 
 
 @app.get("/api/frames/{frame_id}/image")
@@ -294,11 +346,10 @@ def frame_image(frame_id: str, user_id: str = Depends(auth.get_current_user), db
     if frame is None:
         raise HTTPException(404, "Frame not found")
     viewable_session(frame.session_id, user_id, db)
-    # Existing rows use stored_frames/<id>.jpg. Never trust a DB path outside root.
-    path = Path(frame.image_path).resolve()
-    if not path.is_relative_to(FRAME_STORAGE_ROOT) or not path.is_file():
+    path = frame_path(frame, datetime.now(timezone.utc))
+    if path is None:
         raise HTTPException(404, "Image unavailable")
-    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
+    return _OpenedFrameResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
 
 @app.get("/api/me")
 def me(user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):

@@ -1,16 +1,22 @@
 """Isolated API tests: in-memory SQLite, no production DB or LiveKit connection."""
 import os
 import secrets
+import stat
 from unittest.mock import AsyncMock, patch
 from urllib.parse import urlencode
 import asyncio
 import base64
+import builtins
+from contextlib import chdir, contextmanager
+from datetime import datetime, timedelta, timezone
+import io
 import json
 import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
+from PIL import Image
 from sqlalchemy import create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -30,15 +36,45 @@ os.environ["JWT_SECRET_KEY"] = secrets.token_urlsafe(48)
 import main
 import models
 
+
+@contextmanager
+def observe_image_open(image, *, before_open=None):
+    opened = []
+    attempts = []
+
+    def observe(original):
+        def open_file(file, *args, **kwargs):
+            if isinstance(file, (str, os.PathLike)) and Path(file) in (image, Path(image.name)):
+                attempts.append(file)
+                if before_open is not None:
+                    before_open()
+                handle = original(file, *args, **kwargs)
+                opened.append(handle)
+                return handle
+            return original(file, *args, **kwargs)
+        return open_file
+
+    with (
+        patch.object(builtins, "open", observe(builtins.open)),
+        patch.object(io, "open", observe(io.open)),
+        patch.object(os, "open", observe(os.open)),
+    ):
+        yield attempts, opened
+
+
 class Response:
     def __init__(self, messages):
-        self.status_code = next(m["status"] for m in messages if m["type"] == "http.response.start")
+        start = next(m for m in messages if m["type"] == "http.response.start")
+        self.status_code = start["status"]
+        self.headers = dict(start.get("headers", ()))
         self.body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
     def json(self):
         return json.loads(self.body)
 
 class LocalASGIClient:
-    def __init__(self, app): self.app = app
+    def __init__(self, app, *, raise_app_exceptions=True):
+        self.app = app
+        self.raise_app_exceptions = raise_app_exceptions
     def close(self): pass
     def get(self, path, headers=None): return self.request("GET", path, headers=headers)
     def post(self, path, body=None, headers=None, form=False):
@@ -58,11 +94,16 @@ class LocalASGIClient:
                     return {"type": "http.request", "body": content, "more_body": False}
                 await asyncio.Event().wait()
             async def send(message): messages.append(message)
-            await self.app({"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+            scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
                             "http_version": "1.1", "method": method, "scheme": "http",
                             "path": path, "raw_path": path.encode(), "query_string": b"",
                             "root_path": "", "headers": request_headers, "client": ("test", 123),
-                            "server": ("test", 80)}, receive, send)
+                            "server": ("test", 80)}
+            try:
+                await self.app(scope, receive, send)
+            except Exception:
+                if self.raise_app_exceptions or not messages:
+                    raise
             return Response(messages)
         return asyncio.run(run())
 
@@ -95,6 +136,34 @@ class StreamingContract(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         return res.json()
 
+    def private_media(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = directory / "private"
+        root.mkdir()
+        self.enterContext(patch.object(main, "FRAME_STORAGE_ROOT", root))
+        with Image.new("RGB", (8, 6), "red") as image, io.BytesIO() as output:
+            image.save(output, format="JPEG")
+            jpeg = output.getvalue()
+        return root, jpeg
+
+    def frame_fixture(self, session_id, root, jpeg, number=1, *, present=True, **overrides):
+        frame_id = f"{number:032x}"
+        key = f"{frame_id}.jpg"
+        if present:
+            (root / key).write_bytes(jpeg)
+        options = {
+            "id": frame_id, "session_id": session_id, "image_path": key,
+            "captured_at": datetime.now(timezone.utc).replace(tzinfo=None),
+            "expires_at": datetime.now(timezone.utc) + timedelta(hours=1),
+            "width": 8, "height": 6,
+        }
+        return models.Frame(**(options | overrides))
+
+    def seed_frames(self, *frames):
+        with Session(expire_on_commit=False) as db:
+            db.add_all(frames)
+            db.commit()
+
     def test_create_token_stop_contract(self):
         session = self.create()
         self.assertIsNotNone(session["started_at"])
@@ -125,25 +194,226 @@ class StreamingContract(unittest.TestCase):
 
     def test_ownership_and_private_media(self):
         session = self.create()
-        with tempfile.TemporaryDirectory() as directory:
-            main.FRAME_STORAGE_ROOT = Path(directory).resolve()
-            image = Path(directory) / "private.jpg"
-            image.write_bytes(b"test JPEG placeholder")
-            with Session() as db:
-                db.add(models.Frame(id="frame", session_id=session["id"], image_path=str(image)))
-                db.commit()
-            self.assertEqual(self.client.get("/api/frames/frame/image").status_code, 200)
-            main.app.dependency_overrides[main.auth.get_current_user] = lambda: "other"
-            for suffix in ("status", "frames"):
-                self.assertEqual(self.client.get(f"/api/sessions/{session['id']}/{suffix}").status_code, 404)
-            for suffix in ("token", "viewer-token", "stop"):
-                self.assertEqual(self.client.post(f"/api/sessions/{session['id']}/{suffix}").status_code, 404)
-            self.assertEqual(self.client.get("/api/frames/frame/image").status_code, 404)
-            main.app.dependency_overrides[main.auth.get_current_user] = lambda: "owner"
-            with Session() as db:
-                db.query(models.Frame).filter_by(id="frame").first().image_path = str(Path(directory).parent / "outside.jpg")
-                db.commit()
-            self.assertEqual(self.client.get("/api/frames/frame/image").status_code, 404)
+        root, jpeg = self.private_media()
+        frame = self.frame_fixture(session["id"], root, jpeg)
+        self.seed_frames(frame)
+        image_url = f"/api/frames/{frame.id}/image"
+        with chdir(root):
+            self.assertEqual(self.client.get(image_url).status_code, 200)
+        main.app.dependency_overrides[main.auth.get_current_user] = lambda: "other"
+        for suffix in ("status", "frames"):
+            self.assertEqual(self.client.get(f"/api/sessions/{session['id']}/{suffix}").status_code, 404)
+        for suffix in ("token", "viewer-token", "stop"):
+            self.assertEqual(self.client.post(f"/api/sessions/{session['id']}/{suffix}").status_code, 404)
+        self.assertEqual(self.client.get(image_url).status_code, 404)
+        main.app.dependency_overrides[main.auth.get_current_user] = lambda: "owner"
+        outside = root.parent / "outside.jpg"
+        outside.write_bytes(jpeg)
+        with Session.begin() as db:
+            db.get(models.Frame, frame.id).image_path = str(outside)
+        self.assertEqual(self.client.get(image_url).status_code, 404)
+
+    def test_worker_key_resolves_independently_of_working_directory(self):
+        session_id = self.create()["id"]
+        root, jpeg = self.private_media()
+        frame = self.frame_fixture(session_id, root, jpeg)
+        self.seed_frames(frame)
+
+        response = self.client.get(f"/api/frames/{frame.id}/image")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.body, jpeg)
+        self.assertEqual(response.headers[b"content-type"], b"image/jpeg")
+        self.assertEqual(response.headers[b"cache-control"], b"private, no-store")
+
+    def test_frame_list_returns_stored_dimensions_and_api_url(self):
+        session_id = self.create()["id"]
+        root, jpeg = self.private_media()
+        frame = self.frame_fixture(session_id, root, jpeg)
+        self.seed_frames(frame)
+
+        response = self.client.get(f"/api/sessions/{session_id}/frames")
+        self.assertEqual(response.status_code, 200)
+        listed, = response.json()["frames"]
+        self.assertEqual((listed["width"], listed["height"]), (8, 6))
+        self.assertEqual(listed["image_url"], f"/api/frames/{frame.id}/image")
+        self.assertNotIn(str(root), response.body.decode())
+
+    def test_expired_boundary_and_unknown_expiry_images_are_unavailable(self):
+        session_id = self.create()["id"]
+        root, jpeg = self.private_media()
+        now = datetime.now(timezone.utc)
+        with chdir(root), patch.object(main, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = now
+            for number, expiry in enumerate((now - timedelta(seconds=1), now, None), start=1):
+                with self.subTest(expires_at=expiry):
+                    frame = self.frame_fixture(session_id, root, jpeg, number, expires_at=expiry)
+                    self.seed_frames(frame)
+                    response = self.client.get(f"/api/frames/{frame.id}/image")
+                    self.assertEqual(response.status_code, 404)
+                    self.assertEqual(response.json(), {"detail": "Image unavailable"})
+
+    def test_missing_image_returns_generic_404(self):
+        session_id = self.create()["id"]
+        root, jpeg = self.private_media()
+        frame = self.frame_fixture(session_id, root, jpeg, present=False)
+        self.seed_frames(frame)
+        response = self.client.get(f"/api/frames/{frame.id}/image")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json(), {"detail": "Image unavailable"})
+
+    def test_absolute_and_traversal_keys_are_rejected_even_inside_root(self):
+        session_id = self.create()["id"]
+        root, jpeg = self.private_media()
+        frame = self.frame_fixture(session_id, root, jpeg)
+        image = root / frame.image_path
+        self.seed_frames(frame)
+        (root / "nested").mkdir()
+        with chdir(root):
+            for key in (str(image), f"nested/../{image.name}"):
+                with self.subTest(storage_key=key):
+                    with Session.begin() as db:
+                        db.get(models.Frame, frame.id).image_path = key
+                    response = self.client.get(f"/api/frames/{frame.id}/image")
+                    self.assertEqual(response.status_code, 404)
+                    self.assertEqual(response.json(), {"detail": "Image unavailable"})
+
+    def test_image_endpoint_rejects_symlink_escape(self):
+        session_id = self.create()["id"]
+        root, jpeg = self.private_media()
+        frame = self.frame_fixture(session_id, root, jpeg, present=False)
+        self.seed_frames(frame)
+        outside = root.parent / "outside.jpg"
+        outside.write_bytes(jpeg)
+        link = root / frame.image_path
+        try:
+            link.symlink_to(outside)
+        except OSError as error:
+            if getattr(error, "winerror", None) != 1314:
+                raise
+            resolve, lstat = type(link).resolve, type(link).lstat
+            # Exercise both resolvers when Windows denies symlink creation.
+            self.enterContext(patch.object(
+                type(link), "resolve", autospec=True,
+                side_effect=lambda path, *args, **kwargs: (
+                    outside if path.absolute() == link else resolve(path, *args, **kwargs)
+                ),
+            ))
+            self.enterContext(patch.object(
+                type(link), "lstat", autospec=True,
+                side_effect=lambda path: (
+                    types.SimpleNamespace(st_mode=stat.S_IFLNK) if path.absolute() == link else lstat(path)
+                ),
+            ))
+        with chdir(root):
+            response = self.client.get(f"/api/frames/{frame.id}/image")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json(), {"detail": "Image unavailable"})
+
+    def test_frame_routes_enforce_family_consent(self):
+        session_id = self.create()["id"]
+        root, jpeg = self.private_media()
+        frame = self.frame_fixture(session_id, root, jpeg)
+        self.seed_frames(frame)
+        with Session.begin() as db:
+            db.add(models.User(id="family", username="family", role="family_member"))
+            db.add(models.FamilyLink(id="link", camera_user_id="owner", family_user_id="family"))
+        main.app.dependency_overrides.pop(main.auth.get_current_user)
+        headers = {"Authorization": f"Bearer {main.auth.create_access_token({'sub': 'family'})}"}
+        urls = (
+            f"/api/sessions/{session_id}/frames", f"/api/sessions/{session_id}/status",
+            f"/api/frames/{frame.id}/image",
+        )
+        with chdir(root):
+            for consent, status in (("pending", 404), ("approved", 200), ("revoked", 404)):
+                with Session.begin() as db:
+                    db.get(models.FamilyLink, "link").status = consent
+                for url in urls:
+                    with self.subTest(consent=consent, url=url):
+                        response = self.client.get(url, headers=headers)
+                        self.assertEqual(response.status_code, status)
+                        if status == 200 and url.endswith("/image"):
+                            self.assertEqual(response.body, jpeg)
+
+    def test_frame_routes_reject_missing_and_invalid_bearer_tokens(self):
+        session_id = self.create()["id"]
+        root, jpeg = self.private_media()
+        frame = self.frame_fixture(session_id, root, jpeg)
+        self.seed_frames(frame)
+        main.app.dependency_overrides.pop(main.auth.get_current_user)
+        for url in (
+            f"/api/sessions/{session_id}/frames", f"/api/sessions/{session_id}/status",
+            f"/api/frames/{frame.id}/image",
+        ):
+            for headers in (None, {"Authorization": "Bearer invalid.jwt.token"}):
+                with self.subTest(url=url, headers=headers):
+                    self.assertEqual(self.client.get(url, headers=headers).status_code, 401)
+
+    def test_frame_list_limits_to_100_after_filtering_unavailable_frames(self):
+        session_id = self.create()["id"]
+        root, jpeg = self.private_media()
+        now = datetime.now(timezone.utc)
+        available = [
+            self.frame_fixture(session_id, root, jpeg, number, captured_at=now - timedelta(seconds=number))
+            for number in range(1, 102)
+        ]
+        unavailable = (
+            self.frame_fixture(session_id, root, jpeg, 102, captured_at=now, expires_at=now - timedelta(seconds=1)),
+            self.frame_fixture(session_id, root, jpeg, 103, captured_at=now, expires_at=None),
+            self.frame_fixture(session_id, root, jpeg, 104, captured_at=now, present=False),
+        )
+        self.seed_frames(*available, *unavailable)
+        response = self.client.get(f"/api/sessions/{session_id}/frames")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([frame["id"] for frame in response.json()["frames"]], [row.id for row in available[:100]])
+
+    def test_status_counts_only_available_frames_and_uses_latest_available_capture(self):
+        session_id = self.create()["id"]
+        root, jpeg = self.private_media()
+        now = datetime.now(timezone.utc)
+        latest = now - timedelta(minutes=1)
+        self.seed_frames(
+            self.frame_fixture(session_id, root, jpeg, 1, captured_at=latest),
+            self.frame_fixture(session_id, root, jpeg, 2, captured_at=now, present=False),
+            self.frame_fixture(session_id, root, jpeg, 3, captured_at=now, expires_at=now - timedelta(seconds=1)),
+            self.frame_fixture(session_id, root, jpeg, 4, captured_at=now, expires_at=None),
+            self.frame_fixture(session_id, root, jpeg, 5, captured_at=now, image_path="../outside.jpg"),
+        )
+        response = self.client.get(f"/api/sessions/{session_id}/status")
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["saved_frame_count"], 1)
+        self.assertEqual(payload["last_frame_at"], latest.isoformat())
+
+    def test_image_removed_immediately_before_open_returns_generic_404(self):
+        session_id = self.create()["id"]
+        root, jpeg = self.private_media()
+        frame = self.frame_fixture(session_id, root, jpeg)
+        self.seed_frames(frame)
+        image = root / frame.image_path
+        client = LocalASGIClient(main.app, raise_app_exceptions=False)
+        with chdir(root), observe_image_open(image, before_open=lambda: image.unlink(missing_ok=True)) as (attempts, _):
+            response = client.get(f"/api/frames/{frame.id}/image")
+        self.assertTrue(attempts, "The file must disappear at open time, after availability checking")
+        self.assertFalse(image.exists())
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json(), {"detail": "Image unavailable"})
+
+    def test_image_response_closes_opened_file_handles(self):
+        session_id = self.create()["id"]
+        root, jpeg = self.private_media()
+        frame = self.frame_fixture(session_id, root, jpeg)
+        self.seed_frames(frame)
+        with chdir(root), observe_image_open(root / frame.image_path) as (_, opened):
+            response = self.client.get(f"/api/frames/{frame.id}/image")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.body, jpeg)
+        self.assertTrue(opened)
+        for handle in opened:
+            if isinstance(handle, int):
+                with self.assertRaises(OSError):
+                    os.fstat(handle)
+            else:
+                self.assertTrue(handle.closed)
 
     def test_auth_required_and_missing_config(self):
         session = self.create()

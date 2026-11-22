@@ -1,14 +1,22 @@
 """Private frame availability checks for callers that have authorized access."""
 
+import os
 import re
 import stat
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
+from typing import BinaryIO
 
 
 # Match the flat JPEG storage keys accepted by frame cleanup.
 _JPEG_KEY = re.compile(r"[a-z0-9_-]+\.jpe?g", re.ASCII | re.IGNORECASE)
+
+
+def _regular_file(entry: os.stat_result) -> bool:
+    return stat.S_ISREG(entry.st_mode) and not (
+        getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
 
 
 def is_expired(expires_at: datetime, *, clock: Callable[[], datetime]) -> bool:
@@ -39,11 +47,32 @@ def resolve_private_jpeg(*, storage_root: Path, storage_key: str | None) -> Path
         entry = path.lstat()
     except (OSError, RuntimeError, ValueError):
         return None
-    if not stat.S_ISREG(entry.st_mode) or (
-        getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    ):
-        return None
-    return path
+    return path if _regular_file(entry) else None
+
+
+def open_private_jpeg(path: Path) -> tuple[BinaryIO, os.stat_result]:
+    """Open a previously resolved private path and verify its identity before reading."""
+    expected = path.lstat()
+    if not _regular_file(expected):
+        raise FileNotFoundError("Image unavailable")
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(path, flags)
+    try:
+        actual = os.fstat(descriptor)
+        current = path.lstat()
+        if (
+            not _regular_file(actual)
+            or not _regular_file(current)
+            or not os.path.samestat(expected, actual)
+            or not os.path.samestat(current, actual)
+        ):
+            raise FileNotFoundError("Image unavailable")
+        return os.fdopen(descriptor, "rb"), actual
+    except BaseException:
+        os.close(descriptor)
+        raise
 
 
 def available_frame_path(

@@ -18,7 +18,7 @@ class FrameAccessTests(unittest.TestCase):
         self.root = self.directory / "stored_frames"
         self.root.mkdir()
         self.now = datetime(2026, 11, 19, 12, tzinfo=timezone.utc)
-        self.key = "frame_1.jpg"
+        self.key = f"{1:032x}.jpg"
         self.image = self.root / self.key
         with Image.new("RGB", (8, 6)) as image:
             image.save(self.image, format="JPEG")
@@ -51,7 +51,7 @@ class FrameAccessTests(unittest.TestCase):
                 self.assertIsNone(self.available(storage_key=key))
 
     def test_traversal_keys_are_rejected(self):
-        for key in ("../outside.jpg", "..\\outside.jpg", "nested/../frame_1.jpg"):
+        for key in ("../outside.jpg", "..\\outside.jpg", f"nested/../{self.key}"):
             with self.subTest(key=key):
                 self.assertIsNone(self.available(storage_key=key))
 
@@ -78,6 +78,11 @@ class FrameAccessTests(unittest.TestCase):
         for key in keys:
             with self.subTest(key=key):
                 self.assertIsNone(self.available(storage_key=key))
+
+    def test_windows_reparse_point_is_unavailable_even_if_marked_regular(self):
+        info = SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        with patch.object(type(self.image), "lstat", return_value=info):
+            self.assertIsNone(self.available())
 
     def test_key_is_resolved_only_under_configured_root(self):
         other_root = self.directory / "other_frames"
