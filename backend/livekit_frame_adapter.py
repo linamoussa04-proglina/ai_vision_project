@@ -6,6 +6,7 @@ from functools import cached_property
 from io import BytesIO
 
 from livekit import rtc
+import numpy as np
 from PIL import Image
 
 from .frame_receiver import JpegFrame, PublishedTrack
@@ -20,7 +21,7 @@ class _LazyJpegFrame(JpegFrame):
         object.__setattr__(self, "height", frame.height)
 
     @cached_property
-    def jpeg_bytes(self) -> bytes:
+    def rgb_pixels(self) -> np.ndarray:
         if self.width <= 0 or self.height <= 0:
             raise ValueError("LiveKit video frame dimensions must be positive")
 
@@ -31,7 +32,12 @@ class _LazyJpegFrame(JpegFrame):
         elif frame_type in (rtc.VideoBufferType.I420, None):
             # SDK frames declare their type. A frame wrapper can supply its own
             # conversion, but its output must still declare RGB24.
-            rgb = self._frame.convert(rgb24)
+            try:
+                rgb = self._frame.convert(rgb24)
+            except ImportError:
+                raise
+            except Exception:
+                raise ValueError("Could not convert LiveKit video frame to RGB24") from None
         else:
             try:
                 name = rtc.VideoBufferType.Name(frame_type)
@@ -44,8 +50,11 @@ class _LazyJpegFrame(JpegFrame):
         pixels = bytes(rgb.data)
         if len(pixels) != self.width * self.height * 3:
             raise ValueError("LiveKit RGB24 pixel buffer size does not match frame dimensions")
+        return np.frombuffer(pixels, dtype=np.uint8).reshape(self.height, self.width, 3)
 
-        with Image.frombytes("RGB", (self.width, self.height), pixels) as image:
+    @cached_property
+    def jpeg_bytes(self) -> bytes:
+        with Image.fromarray(self.rgb_pixels) as image:
             with BytesIO() as output:
                 image.save(output, format="JPEG")
                 return output.getvalue()

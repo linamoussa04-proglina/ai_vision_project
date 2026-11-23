@@ -7,6 +7,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Protocol
 
+from numpy import ndarray
+
+from .frame_selection import FrameSelector
+
 
 @dataclass(frozen=True)
 class PublishedTrack:
@@ -21,6 +25,10 @@ class JpegFrame:
     jpeg_bytes: bytes
     width: int
     height: int
+
+    @property
+    def rgb_pixels(self) -> ndarray | None:
+        return None
 
 
 class ConnectedRoom(Protocol):
@@ -68,6 +76,7 @@ async def receive_frames(
     save_frame: SaveFrame,
     session_is_active: Callable[[], Awaitable[bool]],
     stop: asyncio.Event,
+    selector: FrameSelector | None = None,
 ) -> None:
     """Receive until stopped, inactive, or disconnected.
 
@@ -99,6 +108,13 @@ async def receive_frames(
                         if now - last_sample < 1.0:
                             continue
                         last_sample = now
+                        if selector is not None:
+                            try:
+                                pixels = frame.rgb_pixels
+                            except ValueError:
+                                continue
+                            if not selector.select(pixels).keep:
+                                continue
                         await _finish_save(save_frame(
                             session_id=session_id,
                             captured_at=datetime.now(timezone.utc),

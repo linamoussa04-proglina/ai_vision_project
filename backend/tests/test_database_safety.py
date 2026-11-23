@@ -19,7 +19,7 @@ from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.schema import CreateColumn, CreateIndex
+from sqlalchemy.schema import CreateColumn, CreateIndex, CreateTable
 
 from backend.frame_access import is_expired
 
@@ -28,10 +28,12 @@ with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
     import migrate
     from backend.frame_cleanup import cleanup_expired_frames
     from frame_storage import FrameStorageError, save_raw_frame
-    from models import CameraSession, Frame, User
+    from models import CameraSession, Frame, FrameObject, FrameText, User
 
 
 REVISION_003 = "003_frame_metadata"
+REVISION_004 = "004_frame_text"
+REVISION_005 = "005_frame_objects"
 FRAME_INDEX = "ix_frames_session_id_captured_at"
 CAPTURED_AT = datetime(2026, 11, 19, 12, tzinfo=timezone.utc)
 RETENTION = timedelta(hours=3)
@@ -273,8 +275,7 @@ class FrameMigrationSafetyTests(unittest.TestCase):
 
     def test_revision_003_rolls_back_ddl_and_can_be_retried(self):
         self.seed_revision_002()
-        version, apply_revision = migrate.REVISIONS[-1]
-        self.assertEqual(version, REVISION_003)
+        apply_revision = dict(migrate.REVISIONS)[REVISION_003]
 
         def fail_after_ddl(connection):
             apply_revision(connection)
@@ -284,7 +285,11 @@ class FrameMigrationSafetyTests(unittest.TestCase):
             )
             raise RuntimeError("simulated failure after migration DDL")
 
-        with patch.object(migrate, "REVISIONS", [*migrate.REVISIONS[:-1], (version, fail_after_ddl)]):
+        revisions = [
+            (version, fail_after_ddl if version == REVISION_003 else apply)
+            for version, apply in migrate.REVISIONS
+        ]
+        with patch.object(migrate, "REVISIONS", revisions):
             with self.assertRaisesRegex(RuntimeError, "simulated failure after migration DDL"):
                 migrate.upgrade(self.engine)
         schema = inspect(self.engine)
@@ -299,8 +304,345 @@ class FrameMigrationSafetyTests(unittest.TestCase):
         self.assert_frame_schema()
         self.assertIn(REVISION_003, self.revisions())
 
+    def seed_revision_003(self):
+        self.seed_revision_002()
+        with patch.object(migrate, "REVISIONS", migrate.REVISIONS[:3]):
+            migrate.upgrade(self.engine)
+        self.assertIn(REVISION_003, self.revisions())
+        self.assertFalse(inspect(self.engine).has_table("frame_text"))
+
+    def test_revision_004_creates_frame_text_on_fresh_install(self):
+        migrate.upgrade(self.engine)
+
+        schema = inspect(self.engine)
+        self.assertIn(REVISION_004, self.revisions())
+        self.assertEqual(
+            schema.get_pk_constraint("frame_text")["constrained_columns"],
+            ["frame_id", "detection_index"],
+        )
+        foreign_key, = schema.get_foreign_keys("frame_text")
+        self.assertEqual(foreign_key["constrained_columns"], ["frame_id"])
+        self.assertEqual(foreign_key["referred_table"], "frames")
+        self.assertEqual(foreign_key["referred_columns"], ["id"])
+        self.assertEqual(foreign_key["options"].get("ondelete"), "CASCADE")
+
+    def test_upgrade_from_revision_003_preserves_existing_frame_and_summary(self):
+        self.seed_revision_003()
+        with self.engine.begin() as connection:
+            connection.execute(Frame.__table__.update().values(width=16, height=12, expires_at=CAPTURED_AT))
+            before = connection.execute(select(Frame.__table__)).one()
+
+        migrate.upgrade(self.engine)
+
+        with self.engine.connect() as connection:
+            self.assertEqual(connection.execute(select(Frame.__table__)).one(), before)
+            self.assertEqual(before.ocr_text, "sample")
+            self.assertIsNone(connection.execute(select(FrameText.frame_id)).first())
+        self.assertIn(REVISION_004, self.revisions())
+
+    def test_revision_004_rolls_back_ddl_and_can_be_retried(self):
+        self.seed_revision_003()
+        apply_revision = dict(migrate.REVISIONS)[REVISION_004]
+
+        def fail_after_ddl(connection):
+            apply_revision(connection)
+            self.assertTrue(inspect(connection).has_table("frame_text"))
+            raise RuntimeError("simulated failure after OCR table creation")
+
+        with patch.object(migrate, "REVISIONS", [*migrate.REVISIONS[:3], (REVISION_004, fail_after_ddl)]):
+            with self.assertRaisesRegex(RuntimeError, "simulated failure after OCR table creation"):
+                migrate.upgrade(self.engine)
+
+        self.assertFalse(inspect(self.engine).has_table("frame_text"))
+        self.assertNotIn(REVISION_004, self.revisions())
+        migrate.upgrade(self.engine)
+        self.assertTrue(inspect(self.engine).has_table("frame_text"))
+        self.assertIn(REVISION_004, self.revisions())
+
+    def seed_revision_004(self):
+        self.seed_revision_003()
+        with patch.object(migrate, "REVISIONS", migrate.REVISIONS[:4]):
+            migrate.upgrade(self.engine)
+        with self.engine.begin() as connection:
+            connection.execute(Frame.__table__.update().values(width=16, height=12))
+            connection.execute(FrameText.__table__.insert().values(
+                frame_id="legacy", detection_index=0, text="sample", confidence=0.9,
+                bounding_box=[[1, 1], [7, 1], [7, 5], [1, 5]], language="en",
+            ))
+        self.assertIn(REVISION_004, self.revisions())
+        self.assertFalse(inspect(self.engine).has_table("frame_objects"))
+
+    def test_revision_005_creates_frame_objects_on_fresh_install(self):
+        migrate.upgrade(self.engine)
+
+        schema = inspect(self.engine)
+        self.assertIn(REVISION_005, self.revisions())
+        self.assertEqual(
+            schema.get_pk_constraint("frame_objects")["constrained_columns"],
+            ["frame_id", "detection_index"],
+        )
+        foreign_key, = schema.get_foreign_keys("frame_objects")
+        self.assertEqual(foreign_key["constrained_columns"], ["frame_id"])
+        self.assertEqual(foreign_key["referred_table"], "frames")
+        self.assertEqual(foreign_key["referred_columns"], ["id"])
+        self.assertEqual(foreign_key["options"].get("ondelete"), "CASCADE")
+
+    def test_upgrade_from_revision_004_preserves_frame_and_ocr_data_on_rerun(self):
+        self.seed_revision_004()
+        with self.engine.connect() as connection:
+            frame = connection.execute(select(Frame.__table__)).one()
+            ocr = connection.execute(select(FrameText.__table__)).one()
+
+        for _ in range(2):
+            migrate.upgrade(self.engine)
+            with self.engine.connect() as connection:
+                self.assertEqual(connection.execute(select(Frame.__table__)).one(), frame)
+                self.assertEqual(connection.execute(select(FrameText.__table__)).one(), ocr)
+                self.assertIsNone(connection.execute(select(FrameObject.frame_id)).first())
+        self.assertEqual(frame.ocr_text, "sample")
+        self.assertEqual(self.revisions().count(REVISION_005), 1)
+
+    def test_revision_005_rolls_back_ddl_and_can_be_retried(self):
+        self.seed_revision_004()
+        apply_revision = dict(migrate.REVISIONS)[REVISION_005]
+
+        def fail_after_ddl(connection):
+            apply_revision(connection)
+            self.assertTrue(inspect(connection).has_table("frame_objects"))
+            raise RuntimeError("simulated failure after object table creation")
+
+        with patch.object(migrate, "REVISIONS", [*migrate.REVISIONS[:4], (REVISION_005, fail_after_ddl)]):
+            with self.assertRaisesRegex(RuntimeError, "simulated failure after object table creation"):
+                migrate.upgrade(self.engine)
+
+        self.assertFalse(inspect(self.engine).has_table("frame_objects"))
+        self.assertNotIn(REVISION_005, self.revisions())
+        migrate.upgrade(self.engine)
+        self.assertTrue(inspect(self.engine).has_table("frame_objects"))
+        self.assertIn(REVISION_005, self.revisions())
+
+
+class FrameTextSafetyTests(unittest.TestCase):
+    def setUp(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.engine = isolated_sqlite(self, directory)
+        migrate.upgrade(self.engine)
+        self.sessions = sessionmaker(bind=self.engine)
+        with self.sessions.begin() as db:
+            db.add(Frame(id="frame", captured_at=CAPTURED_AT.replace(tzinfo=None)))
+        self.box = [[1.5, 2], [7, 2], [7, 5], [1.5, 5]]
+
+    def detection(self, **overrides):
+        fields = {
+            "frame_id": "frame", "detection_index": 0, "text": "Entrée",
+            "confidence": 0.9, "bounding_box": self.box, "language": "fr",
+        }
+        return FrameText(**(fields | overrides))
+
+    def test_frame_text_round_trip_and_migration_rerun_preserves_detections(self):
+        with self.sessions.begin() as db:
+            db.add_all([
+                self.detection(confidence=0),
+                self.detection(detection_index=1, confidence=1, language=None),
+            ])
+
+        migrate.upgrade(self.engine)
+
+        with self.sessions() as db:
+            rows = db.scalars(select(FrameText).order_by(FrameText.detection_index)).all()
+            self.assertEqual(
+                [(row.frame_id, row.detection_index, row.text, row.confidence, row.bounding_box, row.language)
+                 for row in rows],
+                [("frame", 0, "Entrée", 0, self.box, "fr"), ("frame", 1, "Entrée", 1, self.box, None)],
+            )
+
+    def test_confidence_outside_range_is_rejected(self):
+        for confidence in (-0.01, 1.01):
+            with self.subTest(confidence=confidence):
+                with self.assertRaisesRegex(IntegrityError, "ck_frame_text_confidence"):
+                    with self.sessions.begin() as db:
+                        db.add(self.detection(confidence=confidence))
+
+    def test_negative_and_fractional_detection_indices_are_rejected(self):
+        for index in (-1, 0.5):
+            with self.subTest(index=index):
+                with self.assertRaisesRegex(IntegrityError, "ck_frame_text_detection_index"):
+                    with self.sessions.begin() as db:
+                        db.add(self.detection(detection_index=index))
+
+    def test_foreign_key_rejects_missing_parent_frame(self):
+        with self.engine.connect() as connection:
+            self.assertEqual(connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one(), 1)
+        with self.assertRaisesRegex(IntegrityError, "FOREIGN KEY constraint failed"):
+            with self.sessions.begin() as db:
+                db.add(self.detection(frame_id="missing"))
+
+    def test_duplicate_detection_index_for_same_frame_is_rejected(self):
+        with self.sessions.begin() as db:
+            db.add(self.detection())
+        with self.assertRaisesRegex(IntegrityError, "UNIQUE constraint failed"):
+            with self.sessions.begin() as db:
+                db.add(self.detection(text="Exit"))
+        with self.sessions() as db:
+            self.assertEqual(db.get(FrameText, ("frame", 0)).text, "Entrée")
+
+    def test_frame_delete_cascades_only_its_detections(self):
+        with self.sessions.begin() as db:
+            db.add(Frame(id="other", captured_at=CAPTURED_AT.replace(tzinfo=None)))
+            db.flush()
+            db.add_all([self.detection(), self.detection(frame_id="other")])
+
+        with self.sessions.begin() as db:
+            db.delete(db.get(Frame, "frame"))
+
+        with self.sessions() as db:
+            self.assertIsNone(db.get(Frame, "frame"))
+            self.assertEqual(db.scalars(select(FrameText.frame_id)).all(), ["other"])
+
+    def test_rollback_restores_cascade_deleted_frame_and_detections(self):
+        with self.sessions.begin() as db:
+            db.add(self.detection())
+
+        with self.sessions() as db:
+            db.delete(db.get(Frame, "frame"))
+            db.flush()
+            self.assertIsNone(db.scalar(select(Frame.id)))
+            self.assertIsNone(db.scalar(select(FrameText.frame_id)))
+            db.rollback()
+
+        with self.sessions() as db:
+            self.assertIsNotNone(db.get(Frame, "frame"))
+            self.assertEqual(db.get(FrameText, ("frame", 0)).text, "Entrée")
+
+
+class FrameObjectSafetyTests(unittest.TestCase):
+    def setUp(self):
+        directory = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.root = directory / "frames"
+        self.root.mkdir()
+        self.engine = isolated_sqlite(self, directory)
+        migrate.upgrade(self.engine)
+        self.sessions = sessionmaker(bind=self.engine)
+        with self.sessions.begin() as db:
+            db.add(Frame(
+                id="frame", image_path="frame.jpg", expires_at=CAPTURED_AT,
+                captured_at=CAPTURED_AT.replace(tzinfo=None),
+            ))
+        self.box = [1.5, 2, 7, 5.25]
+
+    def detection(self, **overrides):
+        fields = {
+            "frame_id": "frame", "detection_index": 0, "label": "bottle",
+            "confidence": 0.9, "bounding_box": self.box, "detector": "yolo",
+        }
+        return FrameObject(**(fields | overrides))
+
+    def test_objects_round_trip_and_survive_migration_rerun(self):
+        with self.sessions.begin() as db:
+            db.add_all([
+                self.detection(confidence=0),
+                self.detection(detection_index=1, label="chair", confidence=1),
+            ])
+
+        migrate.upgrade(self.engine)
+
+        with self.sessions() as db:
+            rows = db.scalars(select(FrameObject).order_by(FrameObject.detection_index)).all()
+            self.assertEqual(
+                [(row.frame_id, row.detection_index, row.label, row.confidence, row.bounding_box, row.detector)
+                 for row in rows],
+                [("frame", 0, "bottle", 0, self.box, "yolo"), ("frame", 1, "chair", 1, self.box, "yolo")],
+            )
+
+    def test_confidence_outside_range_is_rejected(self):
+        for confidence in (-0.01, 1.01, float("inf")):
+            with self.subTest(confidence=confidence):
+                with self.assertRaisesRegex(IntegrityError, "ck_frame_objects_confidence"):
+                    with self.sessions.begin() as db:
+                        db.add(self.detection(confidence=confidence))
+
+    def test_negative_and_fractional_detection_indices_are_rejected(self):
+        for index in (-1, 0.5):
+            with self.subTest(index=index):
+                with self.assertRaisesRegex(IntegrityError, "ck_frame_objects_detection_index"):
+                    with self.sessions.begin() as db:
+                        db.add(self.detection(detection_index=index))
+
+    def test_empty_label_and_detector_are_rejected(self):
+        for field in ("label", "detector"):
+            for value in ("", "   "):
+                with self.subTest(field=field, value=value):
+                    with self.assertRaisesRegex(IntegrityError, f"ck_frame_objects_{field}"):
+                        with self.sessions.begin() as db:
+                            db.add(self.detection(**{field: value}))
+
+    def test_foreign_key_rejects_missing_parent_frame(self):
+        with self.engine.connect() as connection:
+            self.assertEqual(connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one(), 1)
+        with self.assertRaisesRegex(IntegrityError, "FOREIGN KEY constraint failed"):
+            with self.sessions.begin() as db:
+                db.add(self.detection(frame_id="missing"))
+
+    def test_duplicate_detection_index_for_same_frame_is_rejected(self):
+        with self.sessions.begin() as db:
+            db.add(self.detection())
+        with self.assertRaisesRegex(IntegrityError, "UNIQUE constraint failed"):
+            with self.sessions.begin() as db:
+                db.add(self.detection(label="chair"))
+        with self.sessions() as db:
+            self.assertEqual(db.get(FrameObject, ("frame", 0)).label, "bottle")
+
+    def test_cleanup_cascades_only_detections_of_deleted_frame(self):
+        with self.sessions.begin() as db:
+            db.add(Frame(id="other", captured_at=CAPTURED_AT.replace(tzinfo=None)))
+            db.flush()
+            db.add_all([self.detection(), self.detection(frame_id="other")])
+
+        result = cleanup_expired_frames(
+            session_factory=self.sessions, storage_root=self.root, now=CAPTURED_AT, batch_size=2,
+        )
+
+        self.assertEqual((result.deleted_frames, result.missing_files, result.failures), (1, 1, ()))
+        with self.sessions() as db:
+            self.assertIsNone(db.get(Frame, "frame"))
+            self.assertEqual(db.scalars(select(FrameObject.frame_id)).all(), ["other"])
+
+    def test_rollback_restores_cascade_deleted_frame_and_objects(self):
+        with self.sessions.begin() as db:
+            db.add(self.detection())
+
+        with self.sessions() as db:
+            db.delete(db.get(Frame, "frame"))
+            db.flush()
+            self.assertIsNone(db.scalar(select(Frame.id)))
+            self.assertIsNone(db.scalar(select(FrameObject.frame_id)))
+            db.rollback()
+
+        with self.sessions() as db:
+            self.assertIsNotNone(db.get(Frame, "frame"))
+            self.assertEqual(db.get(FrameObject, ("frame", 0)).label, "bottle")
+
 
 class PostgreSQLCompilationTests(unittest.TestCase):
+    def test_frame_objects_compile_to_postgresql_json_and_constraints(self):
+        ddl = str(CreateTable(FrameObject.__table__).compile(dialect=postgresql.dialect()))
+        for clause in (
+            "bounding_box JSON NOT NULL", "label TEXT NOT NULL", "detector VARCHAR(32) NOT NULL",
+            "PRIMARY KEY (frame_id, detection_index)", "REFERENCES frames (id) ON DELETE CASCADE",
+            "CHECK (confidence >= 0 AND confidence <= 1)",
+            "CHECK (detection_index >= 0 AND detection_index = CAST(detection_index AS INTEGER))",
+            "CHECK (length(trim(label)) > 0)", "CHECK (length(trim(detector)) > 0)",
+        ):
+            self.assertIn(clause, ddl)
+
+    def test_frame_text_compiles_to_postgresql_json_and_constraints(self):
+        ddl = str(CreateTable(FrameText.__table__).compile(dialect=postgresql.dialect()))
+        self.assertIn("bounding_box JSON NOT NULL", ddl)
+        self.assertIn("PRIMARY KEY (frame_id, detection_index)", ddl)
+        self.assertIn("REFERENCES frames (id) ON DELETE CASCADE", ddl)
+        self.assertIn("CHECK (confidence >= 0 AND confidence <= 1)", ddl)
+        self.assertIn("CHECK (detection_index >= 0", ddl)
+
     def test_frame_metadata_compiles_to_postgresql_timestamp_and_index(self):
         dialect = postgresql.dialect()
         expires_at = str(CreateColumn(Frame.__table__.c.expires_at).compile(dialect=dialect))

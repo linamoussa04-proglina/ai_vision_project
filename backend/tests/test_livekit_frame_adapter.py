@@ -9,6 +9,7 @@ from livekit import rtc
 from PIL import Image
 
 from backend.frame_receiver import receive_frames
+from backend.frame_selection import FrameSelector
 from backend.livekit_frame_adapter import LiveKitFrameAdapter, _LazyJpegFrame
 
 
@@ -119,12 +120,12 @@ class LiveKitFrameAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.open_stream.return_value = stream
         return stream
 
-    async def receive(self):
+    async def receive(self, *, selector=None):
         await receive_frames(
             session_id="session", expected_room="expected-room", owner_identity="owner",
             connect_room=self.adapter.connect_room, open_stream=self.adapter.open_stream,
             monotonic=self.clock, save_frame=self.save, session_is_active=self.active,
-            stop=self.stop,
+            stop=self.stop, selector=selector,
         )
 
     def assert_room_released(self):
@@ -183,6 +184,38 @@ class LiveKitFrameAdapterTests(unittest.IsolatedAsyncioTestCase):
         stream.aclose.assert_awaited_once()
         self.save.assert_not_awaited()
         self.assert_room_released()
+
+    async def test_only_sharp_distinct_sampled_candidates_are_encoded_and_saved(self):
+        self.publish()
+        self.clock.side_effect = [0, 0.5, 1, 1.5, 2, 3, 4]
+        sharp = (b"\x00" * 3 + b"\xff" * 3) * 24
+
+        def rgb(data):
+            return SimpleNamespace(width=8, height=6, type=rtc.VideoBufferType.RGB24, data=data)
+
+        first = SimpleNamespace(
+            width=8, height=6, type=rtc.VideoBufferType.I420, convert=Mock(return_value=rgb(sharp)),
+        )
+        skipped = SimpleNamespace(
+            width=8, height=6, type=rtc.VideoBufferType.I420, convert=Mock(return_value=rgb(sharp)),
+        )
+
+        async def frames():
+            for frame in (first, skipped, rgb(sharp), skipped, rgb(bytes(144)), rgb(b""), rgb(sharp[::-1])):
+                yield SimpleNamespace(frame=frame)
+            self.room.emit("disconnected", None)
+
+        self.stream(frames())
+        selector = FrameSelector(minimum_sharpness=100, duplicate_threshold=0.95)
+        with patch.object(Image.Image, "save", autospec=True, side_effect=Image.Image.save) as encode:
+            await asyncio.wait_for(self.receive(selector=selector), 2)
+        skipped.convert.assert_not_called()
+        first.convert.assert_called_once_with(rtc.VideoBufferType.RGB24)
+        self.assertEqual(encode.call_count, 2)
+        self.assertEqual(self.save.await_count, 2)
+        for call in self.save.await_args_list:
+            with Image.open(BytesIO(call.kwargs["jpeg_bytes"])) as image:
+                self.assertEqual((image.format, image.size), ("JPEG", (8, 6)))
 
     async def test_wrong_room_never_subscribes(self):
         publication, _, _ = self.publish()

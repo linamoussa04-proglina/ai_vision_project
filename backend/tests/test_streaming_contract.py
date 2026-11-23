@@ -513,12 +513,16 @@ class StreamingContract(unittest.TestCase):
 
     def test_migrations_are_versioned_and_repeatable(self):
         import migrate
-        from sqlalchemy import inspect, text
+        from sqlalchemy import event, inspect, text
+
+        def enforce_foreign_keys(connection, _record):
+            connection.execute("PRAGMA foreign_keys=ON").close()
 
         for legacy in (False, True):
             with self.subTest(legacy=legacy):
                 isolated = create_engine("sqlite://")
                 self.addCleanup(isolated.dispose)
+                event.listen(isolated, "connect", enforce_foreign_keys)
                 if legacy:
                     with isolated.begin() as connection:
                         connection.execute(text(
@@ -541,7 +545,10 @@ class StreamingContract(unittest.TestCase):
                 self.assertEqual(indexes["ix_frames_session_id_captured_at"], ["session_id", "captured_at"])
                 with isolated.connect() as connection:
                     revisions = connection.execute(text("SELECT version FROM schema_revisions")).scalars().all()
-                self.assertCountEqual(revisions, ["001_existing_baseline", "002_family_consent", "003_frame_metadata"])
+                self.assertCountEqual(revisions, [
+                    "001_existing_baseline", "002_family_consent", "003_frame_metadata", "004_frame_text",
+                    "005_frame_objects",
+                ])
 
     def test_family_denied_for_stopped_session_and_logout_removes_viewer(self):
         session = self.create()

@@ -32,6 +32,8 @@ REVISIONS = [
         models.FamilyLink.__table__, models.ViewerGrant.__table__,
     ))),
     ("003_frame_metadata", add_frame_metadata),
+    ("004_frame_text", partial(create_tables, tables=(models.FrameText.__table__,))),
+    ("005_frame_objects", partial(create_tables, tables=(models.FrameObject.__table__,))),
 ]
 
 def upgrade(target_engine=engine):

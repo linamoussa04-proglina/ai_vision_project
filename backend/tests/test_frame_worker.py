@@ -14,12 +14,15 @@ from PIL import Image
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
+from backend.frame_processing_scheduler import FrameProcessingEvent, FrameProcessingScheduler
 from backend.livekit_frame_adapter import LiveKitFrameAdapter
+from backend.tests.test_frame_selection import checkerboard
 from backend.tests.test_livekit_frame_adapter import MockRoom
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend.frame_worker import run_camera_session
+    from backend.frame_worker import run_camera_session, save_raw_frame
+    from frame_storage import FrameStorageError
     from models import CameraSession, Frame, User
 
 
@@ -70,18 +73,23 @@ class FrameWorkerTests(unittest.IsolatedAsyncioTestCase):
         return stream
 
     @staticmethod
-    def rgb_frame():
-        rgb = rtc.VideoFrame(
-            8, 6, rtc.VideoBufferType.RGB24, b"\x80" * (8 * 6 * 3),
-        )
+    def rgb_frame(inverted=False):
+        colors = b"\x00" * 3 + b"\xff" * 3
+        if inverted:
+            colors = colors[::-1]
         return SimpleNamespace(frame=SimpleNamespace(
-            width=8, height=6, convert=Mock(return_value=rgb),
+            width=8, height=6, type=rtc.VideoBufferType.RGB24, data=colors * 24,
         ))
 
-    async def run_worker(self, session_id="session"):
+    async def one_frame(self):
+        yield self.rgb_frame()
+        self.room.emit("disconnected", None)
+
+    async def run_worker(self, session_id="session", **kwargs):
         await run_camera_session(
             session_id=session_id, session_factory=self.sessions, adapter=self.adapter,
             storage_root=self.storage_root, retention=timedelta(hours=3), stop=self.stop,
+            **kwargs,
         )
 
     def assert_saved_frame(self):
@@ -94,6 +102,7 @@ class FrameWorkerTests(unittest.IsolatedAsyncioTestCase):
             image.load()
             self.assertEqual((image.format, image.size), ("JPEG", (row.width, row.height)))
         self.assertEqual((row.width, row.height), (8, 6))
+        return row
 
     def assert_no_frame(self):
         self.assertEqual(list(self.storage_root.iterdir()), [])
@@ -106,19 +115,123 @@ class FrameWorkerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_valid_session_saves_jpeg_and_matching_database_row(self):
         self.publish()
-
-        async def frames():
-            yield SimpleNamespace(frame=SimpleNamespace(
-                width=8, height=6, type=rtc.VideoBufferType.RGB24,
-                data=b"\x80" * (8 * 6 * 3),
-            ))
-            self.room.emit("disconnected", None)
-
-        stream = self.stream(frames())
+        stream = self.stream(self.one_frame())
         await asyncio.wait_for(self.run_worker(), 5)
         self.assert_saved_frame()
         stream.aclose.assert_awaited_once()
         self.assert_room_released()
+
+    async def test_confirmed_save_offers_the_committed_frame_id(self):
+        self.publish()
+        stream = self.stream(self.one_frame())
+        completed_saves = []
+
+        async def track_save(**kwargs):
+            saved = await save_raw_frame(**kwargs)
+            completed_saves.append(saved)
+            return saved
+
+        def check_offer(frame_id):
+            saved, = completed_saves
+            self.assertEqual(frame_id, saved.id)
+            self.assertEqual(frame_id, self.assert_saved_frame().id)
+            return True
+
+        scheduler = Mock(spec_set=FrameProcessingScheduler)
+        scheduler.offer.side_effect = check_offer
+        with patch("backend.frame_worker.save_raw_frame", side_effect=track_save):
+            await asyncio.wait_for(self.run_worker(processing_scheduler=scheduler), 5)
+
+        scheduler.offer.assert_called_once_with(completed_saves[0].id)
+        scheduler.start.assert_not_called()
+        scheduler.shutdown.assert_not_called()
+        stream.aclose.assert_awaited_once()
+        self.assert_room_released()
+
+    async def test_failed_frame_write_does_not_offer(self):
+        self.publish()
+        stream = self.stream(self.one_frame())
+        scheduler = Mock(spec_set=FrameProcessingScheduler)
+
+        def fail_flush(_session, _context, _instances):
+            raise RuntimeError("Simulated insert failure")
+
+        event.listen(self.sessions, "before_flush", fail_flush)
+        with self.assertRaisesRegex(FrameStorageError, "Could not write frame metadata"):
+            await asyncio.wait_for(self.run_worker(processing_scheduler=scheduler), 5)
+
+        scheduler.offer.assert_not_called()
+        self.assert_no_frame()
+        stream.aclose.assert_awaited_once()
+        self.assert_room_released()
+
+    async def test_lost_commit_acknowledgement_does_not_offer_even_if_jpeg_is_saved(self):
+        self.publish()
+        stream = self.stream(self.one_frame())
+        scheduler = Mock(spec_set=FrameProcessingScheduler)
+        commit = self.sessions.class_.commit
+
+        def commit_then_raise(session):
+            commit(session)
+            raise RuntimeError("Simulated lost commit acknowledgement")
+
+        with patch.object(self.sessions.class_, "commit", commit_then_raise):
+            with self.assertRaisesRegex(FrameStorageError, "commit acknowledgement failed"):
+                await asyncio.wait_for(self.run_worker(processing_scheduler=scheduler), 5)
+
+        scheduler.offer.assert_not_called()
+        self.assert_saved_frame()
+        stream.aclose.assert_awaited_once()
+        self.assert_room_released()
+
+    async def test_full_scheduler_queue_preserves_jpegs_and_capture_continues(self):
+        self.publish()
+        events = []
+        processing_started = asyncio.Event()
+        release_processing = Event()
+        loop = asyncio.get_running_loop()
+
+        def process(frame_id):
+            loop.call_soon_threadsafe(processing_started.set)
+            if not release_processing.wait(5):
+                raise TimeoutError("Test did not release processing")
+
+        scheduler = FrameProcessingScheduler(
+            queue_capacity=1, max_queue_age=30, max_retry_attempts=0, retry_backoff=1,
+            ocr_enabled=True, ocr_processor=process, on_event=events.append,
+        )
+
+        async def frames():
+            yield self.rgb_frame()
+            await asyncio.wait_for(processing_started.wait(), 5)
+            self.assertFalse(scheduler.offer(events[0].frame_id))
+            yield self.rgb_frame(inverted=True)
+            yield self.rgb_frame()
+            yield self.rgb_frame(inverted=True)
+            self.room.emit("disconnected", None)
+
+        stream = self.stream(frames())
+        scheduler.start()
+        try:
+            with patch("backend.frame_worker.monotonic", side_effect=range(4)):
+                await asyncio.wait_for(self.run_worker(processing_scheduler=scheduler), 5)
+            self.assertEqual([event.kind for event in events], [
+                "admitted", "duplicate", "admitted", "queue_full", "queue_full",
+            ])
+            self.assertEqual(events[1], FrameProcessingEvent("duplicate", events[0].frame_id))
+            with self.sessions() as db:
+                rows = {row.id: row for row in db.scalars(select(Frame))}
+            self.assertEqual(set(rows), {event.frame_id for event in events})
+            self.assertEqual(len(rows), 4)
+            for row in rows.values():
+                with Image.open(self.storage_root / row.image_path) as image:
+                    image.load()
+                    self.assertEqual((image.format, image.size), ("JPEG", (8, 6)))
+            stream.aclose.assert_awaited_once()
+            self.assert_room_released()
+        finally:
+            release_processing.set()
+            await scheduler.shutdown()
 
     async def test_wrong_owner_never_subscribes(self):
         publication = self.publish(owner="other")
@@ -139,6 +252,24 @@ class FrameWorkerTests(unittest.IsolatedAsyncioTestCase):
         publication.set_subscribed.assert_not_called()
         self.assert_no_frame()
         self.assert_room_released()
+
+    async def test_two_sessions_have_independent_selector_state(self):
+        with self.sessions.begin() as db:
+            db.add(CameraSession(
+                id="second", user_id="owner", status="active",
+                livekit_room_name="other-room",
+            ))
+        accepted = []
+        image = checkerboard()
+
+        async def observe_selection(*, session_id, selector, **kwargs):
+            accepted.append((session_id, selector.select(image).keep))
+            self.assertEqual(selector.select(image).reason, "near_duplicate")
+
+        with patch("backend.frame_worker.receive_frames", side_effect=observe_selection):
+            await self.run_worker("session")
+            await self.run_worker("second")
+        self.assertEqual(accepted, [("session", True), ("second", True)])
 
     async def test_wrong_room_is_rejected(self):
         publication = self.publish()
@@ -182,6 +313,7 @@ class FrameWorkerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stop_waits_for_real_save_commit_before_cleanup(self):
         self.publish()
+        scheduler = Mock(spec_set=FrameProcessingScheduler)
 
         async def frames():
             yield self.rgb_frame()
@@ -198,17 +330,18 @@ class FrameWorkerTests(unittest.IsolatedAsyncioTestCase):
                 raise TimeoutError("Test did not release the commit")
 
         event.listen(self.sessions, "before_commit", pause_commit)
-        worker = asyncio.create_task(self.run_worker())
+        worker = asyncio.create_task(self.run_worker(processing_scheduler=scheduler))
         try:
             await asyncio.wait_for(committing.wait(), 5)
             self.stop.set()
             done, _ = await asyncio.wait((worker,), timeout=0.01)
             self.assertFalse(done)
+            scheduler.offer.assert_not_called()
             stream.aclose.assert_not_awaited()
             self.room.disconnect.assert_not_awaited()
         finally:
             release_commit.set()
             await asyncio.wait_for(worker, 5)
-        self.assert_saved_frame()
+        scheduler.offer.assert_called_once_with(self.assert_saved_frame().id)
         stream.aclose.assert_awaited_once()
         self.assert_room_released()
