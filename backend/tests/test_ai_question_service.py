@@ -251,3 +251,62 @@ def test_search_filters(monkeypatch):
     assert kwargs["object_label"] == "door"
     assert kwargs["ocr_query"] is None
     assert "not sure" in answer.lower()
+
+def test_evidence_access_denied(monkeypatch):
+    """Do not call Gemini if frame retrieval denies access."""
+
+    from fastapi import HTTPException
+
+    now = datetime.now(timezone.utc)
+
+    # Search returns one candidate frame
+    fake_search = Mock(return_value=[
+        SimpleNamespace(
+            frame_id="frame_001",
+            captured_at=now
+        )
+    ])
+
+    # Evidence reader rejects access
+    def deny_evidence(**kwargs):
+        raise HTTPException(
+            status_code=404,
+            detail="Session not found"
+        )
+
+    fake_gemini = Mock()
+
+    monkeypatch.setattr(
+        service,
+        "search_authorized_frames",
+        fake_search
+    )
+
+    monkeypatch.setattr(
+        service,
+        "load_frame_evidence",
+        deny_evidence
+    )
+
+    monkeypatch.setattr(
+        service,
+        "answer_from_evidence",
+        fake_gemini
+    )
+
+    with pytest.raises(HTTPException) as error:
+        service.answer_session_question(
+            question="What does the sign say?",
+            requester_id="user_001",
+            session_id="session_001",
+            db=object(),
+            session_factory=Mock(),
+            authorize_session=Mock(),
+            storage_root=Path("test_storage"),
+            gemini_client=object()
+        )
+
+    assert error.value.status_code == 404
+
+    # Gemini must never receive unauthorized images
+    fake_gemini.assert_not_called()
