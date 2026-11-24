@@ -1,25 +1,37 @@
 import os
+import re
 import uuid
+from contextlib import asynccontextmanager, contextmanager
+from itertools import islice
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import List, Literal
 
-from fastapi import FastAPI, Depends, HTTPException, File, UploadFile, status
+from fastapi import FastAPI, Depends, HTTPException, File, Query, Request, UploadFile, status
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.routing import APIRoute
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from fastapi.responses import FileResponse
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from livekit import api
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+from starlette.exceptions import HTTPException as StarletteHTTPException
 import aiohttp
+from anyio import AsyncFile
 import time
 from urllib.parse import urlparse
 
 # Import our local modules (ensure database.py, models.py, auth.py are in the same folder)
 import config  # Load backend/.env before importing modules that read configuration.
 import models, auth
+from authorized_frame_search import AuthorizedFrameSearchResult, search_authorized_frames
 from database import engine, get_db
+from frame_access import available_frame_path, open_private_jpeg
+from frame_search import MAX_SEARCH_RESULTS
 
 # Apply versioned migrations with python migrate.py before serving.
 
@@ -222,11 +234,16 @@ async def stop_session(session_id: str, user_id: str = Depends(auth.get_current_
 @app.get("/api/sessions/{session_id}/status")
 def session_status(session_id: str, user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
     session = viewable_session(session_id, user_id, db)
-    frames = db.query(models.Frame).filter(models.Frame.session_id == session.id)
-    latest = frames.order_by(models.Frame.captured_at.desc()).first()
+    now = datetime.now(timezone.utc)
+    count = 0
+    latest = None
+    with available_session_frames(db, session.id, now) as frames:
+        for count, frame in enumerate(frames, start=1):
+            if count == 1:
+                latest = frame.captured_at
     return {**session_payload(session), "streaming_active": None,
-            "receiver_state": "unavailable", "saved_frame_count": frames.count(),
-            "last_frame_at": utc(latest.captured_at) if latest else None}
+            "receiver_state": "unavailable", "saved_frame_count": count,
+            "last_frame_at": utc(latest)}
 
 
 # --- DASHBOARD & VIEWER ---
@@ -275,17 +292,148 @@ def get_viewer_token(session_id: str, user_id: str = Depends(auth.get_current_us
     db.commit()
     return {"token": token, "url": LIVEKIT_URL, "room_name": session.livekit_room_name}
 
+def frame_path(frame, now):
+    return available_frame_path(
+        storage_root=FRAME_STORAGE_ROOT, storage_key=frame.image_path,
+        expires_at=frame.expires_at, clock=lambda: now,
+    )
+
+
+@contextmanager
+def available_session_frames(db, session_id, now):
+    frame = models.Frame
+    statement = select(
+        frame.id, frame.session_id, frame.captured_at, frame.image_path,
+        frame.expires_at, frame.width, frame.height,
+    ).where(
+        frame.session_id == session_id, frame.expires_at > now,
+    ).order_by(frame.captured_at.desc().nulls_last(), frame.id.desc())
+    with db.execute(statement.execution_options(yield_per=100)) as rows:
+        yield (row for row in rows if frame_path(row, now) is not None)
+
+
+class _OpenedFrameResponse(FileResponse):
+    """Use Starlette's range handling with the same verified file throughout."""
+
+    async def __call__(self, scope, receive, send):
+        try:
+            file, self.stat_result = open_private_jpeg(self.path)
+        except (OSError, ValueError):
+            raise HTTPException(404, "Image unavailable") from None
+        with file:
+            self.set_stat_headers(self.stat_result)
+            self._file = AsyncFile(file)
+            # Path-based sendfile would have the server reopen the path.
+            extensions = dict(scope.get("extensions", {}))
+            extensions.pop("http.response.pathsend", None)
+            await super().__call__({**scope, "extensions": extensions}, receive, send)
+
+    @asynccontextmanager
+    async def _open_file(self):
+        yield self._file
+
+
 # No client frame-upload endpoint: the one production path belongs to Member 2's
 # server-side LiveKit receiver. Do not silently accept manual picker uploads.
 @app.get("/api/sessions/{session_id}/frames")
 def get_frames(session_id: str, user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
     viewable_session(session_id, user_id, db)
-    frames = db.query(models.Frame).filter(models.Frame.session_id == session_id).order_by(models.Frame.captured_at.desc()).limit(100).all()
-    return {"frames": [{
-        "id": f.id, "session_id": f.session_id, "captured_at": utc(f.captured_at),
-        "image_url": f"/api/frames/{f.id}/image",
-        "width": None, "height": None,
-    } for f in frames]}
+    now = datetime.now(timezone.utc)
+    with available_session_frames(db, session_id, now) as frames:
+        return {"frames": [{
+            "id": f.id, "session_id": f.session_id, "captured_at": utc(f.captured_at),
+            "image_url": f"/api/frames/{f.id}/image",
+            "width": f.width, "height": f.height,
+        } for f in islice(frames, 100)]}
+
+
+_FRAME_SEARCH_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
+    r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+
+
+class _FrameSearchQuery(BaseModel):
+    start_at: datetime | None = None
+    end_at: datetime | None = None
+    ocr_query: str | None = None
+    object_label: str | None = None
+    limit: int = Field(default=50, ge=1, le=MAX_SEARCH_RESULTS)
+
+    @field_validator("start_at", "end_at", mode="before")
+    @classmethod
+    def parse_timestamp(cls, value):
+        if value is None:
+            return None
+        if not isinstance(value, str) or not _FRAME_SEARCH_TIMESTAMP.fullmatch(value):
+            raise ValueError("Expected an RFC 3339 timestamp with an explicit timezone")
+        try:
+            return datetime.fromisoformat(value.upper()).astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            raise ValueError("Invalid RFC 3339 timestamp") from None
+
+    @field_validator("ocr_query", "object_label")
+    @classmethod
+    def trim_query(cls, value):
+        if value is None:
+            return None
+        value = value.strip()
+        if not value or "\0" in value:
+            raise ValueError("Expected nonempty text without NUL characters")
+        return value
+
+    @field_validator("limit", mode="before")
+    @classmethod
+    def validate_integer(cls, value):
+        if isinstance(value, str) and not re.fullmatch(r"[0-9]+", value):
+            raise ValueError("Expected a whole number")
+        return value
+
+    @model_validator(mode="after")
+    def check_date_range(self):
+        if self.start_at is not None and self.end_at is not None and self.start_at > self.end_at:
+            raise ValueError("start_at must be on or before end_at")
+        return self
+
+
+class _FrameSearchResponse(BaseModel):
+    frames: list[AuthorizedFrameSearchResult]
+
+
+class _PrivateFrameSearchRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def add_private_cache_header(request: Request):
+            try:
+                response = await handler(request)
+            except StarletteHTTPException as exc:
+                response = await http_exception_handler(request, exc)
+            except RequestValidationError as exc:
+                response = await request_validation_exception_handler(request, exc)
+            response.headers["Cache-Control"] = "private, no-store"
+            return response
+
+        return add_private_cache_header
+
+
+def search_session_frames(
+    session_id: str,
+    filters: _FrameSearchQuery = Query(),
+    user_id: str = Depends(auth.get_current_user),
+    db: Session = Depends(get_db),
+):
+    requester = account(user_id, db)
+    return {"frames": search_authorized_frames(
+        db, requester_id=requester.id, session_id=session_id, authorize_session=viewable_session,
+        **filters.model_dump(),
+    )}
+
+
+app.router.add_api_route(
+    "/api/sessions/{session_id}/frames/search", search_session_frames, methods=["GET"],
+    response_model=_FrameSearchResponse, route_class_override=_PrivateFrameSearchRoute,
+)
 
 
 @app.get("/api/frames/{frame_id}/image")
@@ -294,11 +442,10 @@ def frame_image(frame_id: str, user_id: str = Depends(auth.get_current_user), db
     if frame is None:
         raise HTTPException(404, "Frame not found")
     viewable_session(frame.session_id, user_id, db)
-    # Existing rows use stored_frames/<id>.jpg. Never trust a DB path outside root.
-    path = Path(frame.image_path).resolve()
-    if not path.is_relative_to(FRAME_STORAGE_ROOT) or not path.is_file():
+    path = frame_path(frame, datetime.now(timezone.utc))
+    if path is None:
         raise HTTPException(404, "Image unavailable")
-    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
+    return _OpenedFrameResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
 
 @app.get("/api/me")
 def me(user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
