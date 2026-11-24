@@ -10,7 +10,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from backend.ai_evidence_adapter import build_ai_evidence_input
-from backend.gemini_service import answer_from_evidence
+from backend.gemini_service import VisualResponse, answer_from_evidence
 
 
 # Member 2's frame_evidence.py uses backend-local imports
@@ -27,7 +27,9 @@ class FakeModels:
 
     def generate_content(self, **kwargs):
         self.request = kwargs
-        return SimpleNamespace(text="The sign says EXIT.")
+        return SimpleNamespace(
+            text=VisualResponse(status="grounded", answer="The sign says EXIT.").model_dump_json()
+        )
 
 
 class FakeClient:

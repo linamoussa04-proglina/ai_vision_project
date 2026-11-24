@@ -90,7 +90,7 @@ class MultimediaPipelineTests(unittest.IsolatedAsyncioTestCase):
         with self.session() as db, db.begin():
             self.assertEqual(db.scalars(text("SELECT version FROM schema_revisions ORDER BY version")).all(), [
                 "001_existing_baseline", "002_family_consent", "003_frame_metadata",
-                "004_frame_text", "005_frame_objects",
+                "004_frame_text", "005_frame_objects", "006_ai_questions",
             ])
             db.add_all([
                 User(id="owner", role="camera_user"),

@@ -2,14 +2,22 @@
 
 from pathlib import Path
 
+from ai_evidence_adapter import build_ai_evidence_input
+from answer_language import resolve_answer_language
 from authorized_frame_search import search_authorized_frames
 from frame_evidence import load_frame_evidence
-from ai_evidence_adapter import build_ai_evidence_input
-from gemini_service import answer_from_evidence
+from gemini_service import MAX_FRAMES, MAX_JPEG_BYTES, answer_from_evidence
 
-MAX_FRAMES = 3
-MAX_JPEG_BYTES = 5_000_000
 MAX_QUESTION_CHARS = 500
+
+
+def validate_question(question):
+    if not isinstance(question, str) or not question.strip() or "\0" in question:
+        raise ValueError("Question must be nonempty text")
+    if len(question) > MAX_QUESTION_CHARS:
+        raise ValueError("Question is too long")
+    question.encode("utf-8")
+    return question.strip()
 
 
 def answer_session_question(
@@ -21,7 +29,9 @@ def answer_session_question(
     session_factory,
     authorize_session,
     storage_root: Path,
-    gemini_client,
+    gemini_client=None,
+    client_factory=None,
+    language="auto",
     start_at=None,
     end_at=None,
     ocr_query=None,
@@ -29,28 +39,25 @@ def answer_session_question(
 ):
     """Answer using evidence from an authorized session."""
 
-    # 1. Validate the question
-    if not isinstance(question, str) or not question.strip():
-        raise ValueError("Question cannot be empty")
+    question = validate_question(question)
+    language = resolve_answer_language(language, question)
 
-    if len(question) > MAX_QUESTION_CHARS:
-        raise ValueError("Question is too long")
+    # Release the search locks before the private reader starts its transaction.
+    try:
+        candidates = search_authorized_frames(
+            db,
+            requester_id=requester_id,
+            session_id=session_id,
+            authorize_session=authorize_session,
+            start_at=start_at,
+            end_at=end_at,
+            ocr_query=ocr_query,
+            object_label=object_label,
+            limit=20,
+        )
+    finally:
+        db.rollback()
 
-    # 2. Find candidate frames in the authorized session
-    candidates = search_authorized_frames(
-    db,
-    requester_id=requester_id,
-    session_id=session_id,
-    authorize_session=authorize_session,
-    start_at=start_at,
-    end_at=end_at,
-    ocr_query=ocr_query,
-    object_label=object_label,
-    limit=20,
-)
-
-    # Initial selection strategy:
-    # most recent candidate frames
     candidates = sorted(
         candidates,
         key=lambda frame: frame.captured_at.timestamp()
@@ -64,7 +71,6 @@ def answer_session_question(
         for frame in candidates[:MAX_FRAMES]
     ]
 
-    # 3. Load private images with fresh authorization
     frames = load_frame_evidence(
         requester_id=requester_id,
         session_id=session_id,
@@ -76,7 +82,6 @@ def answer_session_question(
         max_total_jpeg_bytes=MAX_JPEG_BYTES,
     )
 
-    # 4. Build Member 2's evidence input
     evidence = build_ai_evidence_input(
         question=question,
         evidence=frames,
@@ -85,8 +90,9 @@ def answer_session_question(
         max_total_jpeg_bytes=MAX_JPEG_BYTES,
     )
 
-    # 5. Generate the answer with Gemini
     return answer_from_evidence(
         evidence,
         client=gemini_client,
+        client_factory=client_factory,
+        language=language,
     )

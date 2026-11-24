@@ -1,10 +1,43 @@
 # Current authentication and app updates
 
 See [app-improvements.md](app-improvements.md) for the current registration,
-secure session restoration, direct camera controls, and missing voice backend.
+secure session restoration and direct camera controls. See [AI question endpoints](#ai-question-endpoints)
+for the current voice and text contracts.
 POST /api/register accepts username, password and optional role (camera_user or
 family_member, default camera_user). Passwords use bcrypt; registration never
 grants viewing access. Existing session and consent contracts below are preserved.
+
+## AI question endpoints
+
+All AI question requests require the existing Bearer token. Camera owners and
+family members with current approval may ask about a session. Polling requires
+both ownership of the question and current access to the session.
+
+| Endpoint | Request | Successful response |
+| --- | --- | --- |
+| `POST /api/sessions/{session_id}/questions/audio` | Multipart `audio` with AAC in an M4A container, optional `language` | `202` and the question object with `status: "pending"` |
+| `GET /api/questions/{question_id}` | Bearer token | `200` with `{"question": {...}, "answer": {...}}` |
+| `POST /api/ask-text` | JSON `session_id`, `question_text`, optional `language` | `200` with saved `question` and `answer` objects. Flutter uses this route |
+| `POST /api/sessions/{session_id}/questions/text` | JSON `question`, optional `language` | `200` with `{"question": "...", "answer": "..."}` |
+
+The language values are `en`, `fr`, and `auto` (default). Audio uploads
+accept up to 5,000,000 bytes and accept Flutter's generic multipart file MIME
+after checking the M4A container. Text questions allow up to 500 characters.
+
+- The question object contains `id`, `session_id`, `question_text`,
+  `language`, `status`, `asked_at` (UTC ISO 8601), and `error_message`.
+- The answer object contains `question_id`, `answer_text`, `language`,
+  `status`, `is_uncertain`, `audio_url`, and `evidence`. The current
+  prototype returns `audio_url: null` and `evidence: []`.
+- Audio states are `pending`, `processing`, `completed`, and `failed`.
+  A localized uncertainty response is `completed` with `is_uncertain: true`.
+  Answer text is null while pending or when processing fails. `auto` resolves to
+  `en` or `fr` after successful transcription. A failed transcription can
+  leave `language: "auto"`.
+- The server responds with `401` for invalid authentication, `404` for
+  inaccessible sessions or questions, `413` for oversized uploads, `415`
+  for unsupported media, and a sanitized `502` when text-answer generation
+  fails at the provider.
 
 # Current family login/viewing implementation
 

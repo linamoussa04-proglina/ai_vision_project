@@ -9,13 +9,13 @@ from backend.ai_evidence_adapter import (
     UntrustedObservations,
 )
 
-from backend.gemini_service import answer_from_evidence
+from backend.gemini_service import VisualResponse, answer_from_evidence
 
 
 class FakeModels:
     def generate_content(self, **kwargs):
         return SimpleNamespace(
-            text="The sign says EXIT."
+            text=VisualResponse(status="grounded", answer="The sign says EXIT.").model_dump_json()
         )
 
 

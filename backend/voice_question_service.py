@@ -1,10 +1,12 @@
-
 """Coordinate speech recognition and AI question answering."""
 
 from pathlib import Path
 
-from speech_service import transcribe_audio
-from ai_question_service import answer_session_question
+from fastapi import HTTPException
+
+from ai_question_service import answer_session_question, validate_question
+from answer_language import SUPPORTED_LANGUAGES, resolve_answer_language
+from speech_service import MAX_AUDIO_BYTES, transcribe_audio
 
 
 def process_voice_question(
@@ -17,45 +19,41 @@ def process_voice_question(
     session_factory,
     authorize_session,
     storage_root: Path,
-    gemini_client,
+    gemini_client=None,
+    client_factory=None,
     transcribe_fn=None,
     answer_fn=None,
+    on_transcribed=None,
 ):
     """Process a recorded question using authorized frames."""
-
-    # Allow fake functions during unit tests
-    if transcribe_fn is None:
-        transcribe_fn = transcribe_audio
-
-    if answer_fn is None:
-        answer_fn = answer_session_question
-
-    # Check the recording before processing
     if not isinstance(audio_bytes, bytes) or not audio_bytes:
         raise ValueError("Audio recording is empty")
-
-    if len(audio_bytes) > 5_000_000:
+    if len(audio_bytes) > MAX_AUDIO_BYTES:
         raise ValueError("Audio recording is too large")
-
-    if language not in ("en", "fr", "auto"):
+    if language not in SUPPORTED_LANGUAGES:
         raise ValueError("Unsupported language")
 
-    # Verify session authorization before calling Gemini
-    authorize_session(session_id, requester_id, db)
+    try:
+        if authorize_session(session_id, requester_id, db) is None:
+            raise HTTPException(404, "Session not found")
+    finally:
+        db.rollback()
 
-    # 1. Convert audio into text
-    question = transcribe_fn(
+    question = (transcribe_fn or transcribe_audio)(
         audio_bytes=audio_bytes,
         language=language,
         client=gemini_client,
+        client_factory=client_factory,
     )
-
-    # 2. Validate transcription
     if not question or not question.strip():
         raise ValueError("No question was transcribed")
 
-    # 3. Answer using the existing AI evidence pipeline
-    answer = answer_fn(
+    question = validate_question(question)
+    language = resolve_answer_language(language, question)
+    if on_transcribed is not None:
+        on_transcribed(question, language)
+
+    answer = (answer_fn or answer_session_question)(
         question=question,
         requester_id=requester_id,
         session_id=session_id,
@@ -64,11 +62,7 @@ def process_voice_question(
         authorize_session=authorize_session,
         storage_root=storage_root,
         gemini_client=gemini_client,
+        client_factory=client_factory,
+        language=language,
     )
-
-    # 4. Return text for the API
-    return {
-        "question": question,
-        "answer": answer,
-        "language": language,
-    }
+    return {"question": question, "answer": answer, "language": language}

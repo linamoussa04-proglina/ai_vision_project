@@ -1,260 +1,165 @@
+"""Authenticated audio-question upload and question status endpoints."""
 
-"""Authenticated audio-question endpoints."""
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
+from starlette.requests import ClientDisconnect
 
-import os
-from pathlib import Path
-
-from dotenv import load_dotenv
-from fastapi import (
-    APIRouter,
-    BackgroundTasks,
-    Depends,
-    File,
-    Form,
-    HTTPException,
-    UploadFile,
-)
-from google import genai
-from sqlalchemy.orm import Session
-
+from ai_question_store import create_question, get_question, question_payload, question_result_payload, update_question
+from ai_routes import PrivateQuestionRoute, require_question_access
+from answer_language import SUPPORTED_LANGUAGES
 from auth import get_current_user
 from database import get_db
-from ai_question_store import (
-    create_question,
-    get_question,
-    update_question,
-)
+from speech_service import MAX_AUDIO_BYTES, is_m4a_recording
 from voice_question_service import process_voice_question
 
 
-load_dotenv(
-    Path(__file__).resolve().parent
-    / "ai_assistant"
-    / ".env"
-)
-
-MAX_AUDIO_BYTES = 5_000_000
+MAX_FORM_BYTES = MAX_AUDIO_BYTES + 16_384
+AUDIO_TYPES = {"audio/mp4", "audio/m4a", "audio/x-m4a", "application/octet-stream"}
 
 
-def get_requester_id(user):
-    """Extract the authenticated user's stable ID."""
-
-    if isinstance(user, str):
-        return user
-
-    if isinstance(user, dict):
-        value = user.get("id") or user.get("user_id") or user.get("sub")
-    else:
-        value = (
-            getattr(user, "id", None)
-            or getattr(user, "user_id", None)
-        )
-
-    if value is None:
-        raise HTTPException(
-            status_code=500,
-            detail="Invalid authenticated user",
-        )
-
-    return str(value)
+class UploadTooLarge(MultiPartException):
+    pass
 
 
-def create_voice_router(
-    *,
-    authorize_session,
-    session_factory,
-    storage_root,
-    client_factory=None,
-):
-    router = APIRouter()
+async def read_audio_upload(request):
+    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type != "multipart/form-data":
+        raise HTTPException(415, "Expected multipart form data")
 
-    if client_factory is None:
-        client_factory = lambda: genai.Client(
-            api_key=os.environ["GEMINI_API_KEY"]
-        )
+    async def bounded_stream():
+        size = 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > MAX_FORM_BYTES:
+                raise UploadTooLarge("Audio upload is too large")
+            yield chunk
 
-    def process_saved_question(
-        question_id,
-        requester_id,
-        session_id,
-        language,
-        audio_bytes,
-    ):
-        """Run processing with a fresh database session."""
+    content_length = request.headers.get("content-length", "")
+    if content_length.isascii() and content_length.isdecimal() and int(content_length) > MAX_FORM_BYTES:
+        raise HTTPException(413, "Audio upload is too large")
 
-        db = session_factory()
+    try:
+        form = await MultiPartParser(
+            request.headers, bounded_stream(), max_files=1, max_fields=1, max_part_size=16,
+        ).parse()
+    except UploadTooLarge:
+        raise HTTPException(413, "Audio upload is too large") from None
+    except (MultiPartException, ClientDisconnect):
+        raise HTTPException(400, "Invalid audio upload") from None
+
+    try:
+        audio = form.get("audio")
+        language = form.get("language", "auto")
+        if form.keys() - {"audio", "language"} or not isinstance(audio, UploadFile):
+            raise HTTPException(400, "Expected one audio file")
+        if not isinstance(language, str) or language not in SUPPORTED_LANGUAGES:
+            raise HTTPException(400, "Unsupported language")
+        if audio.content_type not in AUDIO_TYPES:
+            raise HTTPException(415, "Only M4A audio is supported")
+        audio_bytes = await audio.read(MAX_AUDIO_BYTES + 1)
+        if not audio_bytes:
+            raise HTTPException(400, "Audio recording is empty")
+        if len(audio_bytes) > MAX_AUDIO_BYTES:
+            raise HTTPException(413, "Audio recording is too large")
+        if not await run_in_threadpool(is_m4a_recording, audio_bytes):
+            raise HTTPException(415, "Invalid M4A recording")
+        return audio_bytes, language
+    finally:
+        await form.close()
+
+
+def create_voice_router(*, authorize_session, session_factory, storage_root, client_factory=None):
+    router = APIRouter(route_class=PrivateQuestionRoute)
+
+    def process_saved_question(question_id, requester_id, session_id, language, audio_bytes):
+        def save_status(status, expected_status, **values):
+            with session_factory() as db:
+                return update_question(
+                    db, question_id=question_id, requester_id=requester_id,
+                    status=status, expected_status=expected_status, **values,
+                ) is not None
+
+        def save_transcription(question, resolved_language):
+            if not save_status(
+                "processing", "processing", question_text=question, language=resolved_language,
+            ):
+                raise RuntimeError("Question processing was interrupted")
 
         try:
-            update_question(
-                db,
-                question_id=question_id,
-                requester_id=requester_id,
-                status="processing",
-            )
-
-            result = process_voice_question(
-                audio_bytes=audio_bytes,
-                language=language,
-                requester_id=requester_id,
-                session_id=session_id,
-                db=db,
-                session_factory=session_factory,
-                authorize_session=authorize_session,
-                storage_root=storage_root,
-                gemini_client=client_factory(),
-            )
-
-            answer = result["answer"]
-
-            if not isinstance(answer, str):
-                raise ValueError(
-                    "AI service returned an invalid answer"
-                )
-
-            update_question(
-                db,
-                question_id=question_id,
-                requester_id=requester_id,
-                status="completed",
-                question_text=result["question"],
-                answer_text=answer,
-            )
-
-        except Exception:
-            db.rollback()
-
-            # Never store provider secrets or raw exception text.
-            try:
-                update_question(
-                    db,
-                    question_id=question_id,
+            if not save_status("processing", "pending"):
+                return
+            with session_factory() as db:
+                result = process_voice_question(
+                    audio_bytes=audio_bytes,
+                    language=language,
                     requester_id=requester_id,
-                    status="failed",
-                    error_message="AI processing failed",
+                    session_id=session_id,
+                    db=db,
+                    session_factory=session_factory,
+                    authorize_session=authorize_session,
+                    storage_root=storage_root,
+                    client_factory=client_factory,
+                    on_transcribed=save_transcription,
                 )
+                require_question_access(authorize_session, session_id, requester_id, db)
+                update_question(
+                    db, question_id=question_id, requester_id=requester_id,
+                    status="completed", expected_status="processing",
+                    question_text=result["question"], answer_text=result["answer"], language=result["language"],
+                )
+        except Exception:
+            # If persistence itself is unavailable, the stale-question recovery handles the row.
+            try:
+                save_status("failed", "processing", error_message="AI processing failed")
             except Exception:
-                db.rollback()
-                # A production worker should log this securely.
-        finally:
-            db.close()
+                pass
 
     @router.post(
         "/api/sessions/{session_id}/questions/audio",
         status_code=202,
+        openapi_extra={"requestBody": {"required": True, "content": {"multipart/form-data": {
+            "schema": {"type": "object", "required": ["audio"], "properties": {
+                "audio": {"type": "string", "format": "binary"},
+                "language": {"type": "string", "enum": ["en", "fr", "auto"], "default": "auto"},
+            }},
+        }}}},
     )
     async def upload_audio_question(
         session_id: str,
+        request: Request,
         background_tasks: BackgroundTasks,
-        audio: UploadFile = File(...),
-        language: str = Form("auto"),
-        current_user=Depends(get_current_user),
-        db: Session = Depends(get_db),
+        requester_id: str = Depends(get_current_user),
     ):
-        requester_id = get_requester_id(current_user)
+        def check_access():
+            with session_factory() as db:
+                require_question_access(authorize_session, session_id, requester_id, db)
 
-        # Deny access before reading or processing audio.
-        authorize_session(session_id, current_user, db)
+        def save_question():
+            with session_factory() as db:
+                require_question_access(authorize_session, session_id, requester_id, db)
+                saved = create_question(db, session_id=session_id, requester_id=requester_id, language=language)
+                return question_payload(saved)
 
-        if language not in ("en", "fr", "auto"):
-            raise HTTPException(
-                status_code=400,
-                detail="Unsupported language",
-            )
-
-        if audio.content_type not in (
-            "audio/mp4",
-            "audio/m4a",
-            "audio/x-m4a",
-        ):
-            raise HTTPException(
-                status_code=415,
-                detail="Only M4A audio is supported",
-            )
-
-        audio_bytes = await audio.read(
-            MAX_AUDIO_BYTES + 1
-        )
-
-        if not audio_bytes:
-            raise HTTPException(
-                status_code=400,
-                detail="Audio recording is empty",
-            )
-
-        if len(audio_bytes) > MAX_AUDIO_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail="Audio recording is too large",
-            )
-
-        question = create_question(
-            db,
-            session_id=session_id,
-            requester_id=requester_id,
-            language=language,
-        )
-
+        await run_in_threadpool(check_access)
+        audio_bytes, language = await read_audio_upload(request)
+        question = await run_in_threadpool(save_question)
         background_tasks.add_task(
-            process_saved_question,
-            question.id,
-            requester_id,
-            session_id,
-            language,
-            audio_bytes,
+            process_saved_question, question["id"], requester_id, session_id, language, audio_bytes,
         )
-
-        return {
-            "id": question.id,
-            "session_id": question.session_id,
-            "status": question.status,
-            "language": question.language,
-        }
+        return question
 
     @router.get("/api/questions/{question_id}")
     def read_question(
         question_id: str,
-        current_user=Depends(get_current_user),
-        db: Session = Depends(get_db),
+        requester_id: str = Depends(get_current_user),
+        db=Depends(get_db),
     ):
-        requester_id = get_requester_id(current_user)
-
-        question = get_question(
-            db,
-            question_id=question_id,
-            requester_id=requester_id,
-        )
-
+        question = get_question(db, question_id=question_id, requester_id=requester_id)
         if question is None:
-            raise HTTPException(
-                status_code=404,
-                detail="Question not found",
-            )
-
-        # Verify that session access still exists.
-        authorize_session(
-            question.session_id,
-            current_user,
-            db,
-        )
-
-        return {
-            "question": {
-                "id": question.id,
-                "session_id": question.session_id,
-                "question_text": question.question_text,
-                "language": question.language,
-                "status": question.status,
-                "error_message": question.error_message,
-            },
-            "answer": {
-                "question_id": question.id,
-                "answer_text": question.answer_text,
-                "language": question.language,
-                "status": question.status,
-                "is_uncertain": None,
-                "audio_url": None,
-                "evidence": [],
-            },
-        }
+            raise HTTPException(404, "Question not found")
+        require_question_access(authorize_session, question.session_id, requester_id, db)
+        return question_result_payload(question)
 
     return router

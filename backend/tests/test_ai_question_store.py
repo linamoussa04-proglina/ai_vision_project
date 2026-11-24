@@ -223,6 +223,24 @@ def test_recovery_preserves_recent_question(db):
     assert question.status == "processing"
 
 
+def test_recovery_cannot_be_overwritten_by_a_late_worker(db):
+    question = create_question(db, session_id="session_001", requester_id="user_001")
+    question_id = question.id
+    claim = dict(question_id=question_id, requester_id="user_001", status="processing", expected_status="pending")
+    assert update_question(db, **claim) is not None
+    assert update_question(db, **claim) is None
+    question.created_at = datetime.now(timezone.utc) - timedelta(minutes=30)
+    db.commit()
+    assert recover_stale_questions(db) == 1
+
+    updated = update_question(
+        db, question_id=question_id, requester_id="user_001",
+        expected_status="processing", status="completed", answer_text="Late response",
+    )
+    assert updated is None
+    assert question.status == "failed" and question.answer_text is None
+
+
 def test_invalid_recovery_age(db):
     with pytest.raises(ValueError, match="positive"):
         recover_stale_questions(

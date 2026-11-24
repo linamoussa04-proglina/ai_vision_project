@@ -4,7 +4,7 @@
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
-from gemini_service import answer_from_evidence
+from gemini_service import VisualResponse, answer_from_evidence
 
 
 class FakeModels:
@@ -15,7 +15,7 @@ class FakeModels:
         self.last_request = kwargs
 
         return SimpleNamespace(
-            text="The sign says EXIT."
+            text=VisualResponse(status="grounded", answer="The sign says EXIT.").model_dump_json()
         )
 
 

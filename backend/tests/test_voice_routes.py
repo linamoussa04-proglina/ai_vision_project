@@ -1,8 +1,10 @@
 
 """Tests for the authenticated audio-question API."""
 
+import os
 import sys
 from pathlib import Path
+from struct import pack
 
 import pytest
 from fastapi import FastAPI, Header, HTTPException
@@ -12,11 +14,12 @@ from sqlalchemy.orm import sessionmaker
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
+os.environ.setdefault("DATABASE_URL", "sqlite://")
+os.environ.setdefault("JWT_SECRET_KEY", "offline-voice-route-test-signing-secret")
 
 import voice_routes
 
 from auth import get_current_user
-from database import get_db
 from ai_question_store import AIQuestionBase
 from voice_routes import create_voice_router
 
@@ -81,7 +84,7 @@ def api(tmp_path, monkeypatch):
     app = FastAPI()
 
     app.dependency_overrides[get_current_user] = test_user
-    app.dependency_overrides[get_db] = test_db
+    app.dependency_overrides[voice_routes.get_db] = test_db
 
     app.include_router(
         create_voice_router(
@@ -98,7 +101,22 @@ def api(tmp_path, monkeypatch):
     engine.dispose()
 
 
-def upload(client, *, content=b"fake-audio", mime="audio/mp4"):
+def make_m4a(*, handler=b"soun", codec=b"mp4a", media=b"sample"):
+    """Make a synthetic M4A container for tests that replace the provider."""
+    def box(kind, data):
+        return pack(">I4s", len(data) + 8, kind) + data
+
+    ftyp = box(b"ftyp", b"M4A \0\0\0\0")
+    hdlr = box(b"hdlr", b"\0" * 8 + handler)
+    stsd = box(b"stsd", pack(">II", 0, 1) + box(codec, b"\0" * 28))
+    stsz = box(b"stsz", pack(">III", 0, len(media), 1))
+    mdia = box(b"mdia", hdlr + box(b"minf", box(b"stbl", stsd + stsz)))
+    return ftyp + box(b"moov", box(b"trak", mdia)) + box(b"mdat", media)
+
+
+def upload(client, *, content=None, mime="audio/mp4"):
+    if content is None:
+        content = make_m4a()
     return client.post(
         "/api/sessions/session_001/questions/audio",
         files={
@@ -116,6 +134,7 @@ def test_upload_audio(api):
     data = response.json()
     assert data["id"].startswith("question_")
     assert data["session_id"] == "session_001"
+    assert data["asked_at"].endswith("+00:00")
 
 
 def test_get_completed_question(api):
@@ -152,6 +171,33 @@ def test_unsupported_audio_format(api):
     )
 
     assert response.status_code == 415
+
+
+@pytest.mark.parametrize("content", [
+    b"renamed-plain-text", make_m4a(handler=b"vide"), make_m4a(codec=b"alac"),
+    make_m4a(media=b""), make_m4a()[:-1],
+])
+def test_reject_invalid_m4a_payload(api, content):
+    assert upload(api, content=content, mime="application/octet-stream").status_code == 415
+
+
+def test_oversized_audio(api):
+    limit = voice_routes.MAX_AUDIO_BYTES
+    assert upload(api, content=b"x" * (limit + 1)).status_code == 413
+
+
+def test_oversized_chunked_upload(api):
+    def chunks():
+        yield b'--boundary\r\nContent-Disposition: form-data; name="audio"; filename="test.m4a"\r\n\r\n'
+        yield b"x" * voice_routes.MAX_FORM_BYTES
+        yield b"\r\n--boundary--\r\n"
+
+    response = api.post(
+        "/api/sessions/session_001/questions/audio",
+        content=chunks(),
+        headers={"Content-Type": "multipart/form-data; boundary=boundary"},
+    )
+    assert response.status_code == 413
 
 
 def test_empty_audio(api):

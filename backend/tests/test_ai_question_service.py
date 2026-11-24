@@ -2,6 +2,7 @@
 """Tests for the AI question service."""
 
 import sys
+import os
 from pathlib import Path
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ import pytest
 # Allow imports from the existing backend structure
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
+os.environ.setdefault("DATABASE_URL", "sqlite://")
 
 import ai_question_service as service
 from frame_evidence import FrameEvidence
@@ -85,7 +87,7 @@ def test_question_pipeline(monkeypatch):
         question="What does the sign say?",
         requester_id="user_001",
         session_id="session_001",
-        db=object(),
+        db=Mock(),
         session_factory=session_factory,
         authorize_session=auth_function,
         storage_root=Path("test_storage"),
@@ -128,7 +130,7 @@ def test_empty_question():
             question="   ",
             requester_id="user_001",
             session_id="session_001",
-            db=None,
+            db=Mock(),
             session_factory=None,
             authorize_session=None,
             storage_root=Path("test_storage"),
@@ -162,7 +164,7 @@ def test_unauthorized_session(monkeypatch):
             question="What is visible?",
             requester_id="wrong_user",
             session_id="session_001",
-            db=None,
+            db=Mock(),
             session_factory=None,
             authorize_session=None,
             storage_root=Path("test_storage"),
@@ -192,7 +194,7 @@ def test_no_frames(monkeypatch):
         question="What is in front of me?",
         requester_id="user_001",
         session_id="session_001",
-        db=None,
+        db=Mock(),
         session_factory=None,
         authorize_session=None,
         storage_root=Path("test_storage"),
@@ -234,7 +236,7 @@ def test_search_filters(monkeypatch):
         question="What was written on the door?",
         requester_id="user_001",
         session_id="session_001",
-        db=object(),
+        db=Mock(),
         session_factory=Mock(),
         authorize_session=Mock(),
         storage_root=Path("test_storage"),
@@ -299,7 +301,7 @@ def test_evidence_access_denied(monkeypatch):
             question="What does the sign say?",
             requester_id="user_001",
             session_id="session_001",
-            db=object(),
+            db=Mock(),
             session_factory=Mock(),
             authorize_session=Mock(),
             storage_root=Path("test_storage"),

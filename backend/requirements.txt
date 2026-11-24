@@ -12,3 +12,5 @@ python-dotenv>=1.0,<2.0
 Pillow==13.0.0
 numpy==2.5.5
 opencv-python-headless==5.1.0.95
+google-genai==3.6.1
+langdetect==1.0.9

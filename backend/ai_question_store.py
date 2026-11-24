@@ -13,6 +13,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import declarative_base
 
+from answer_language import SUPPORTED_LANGUAGES, UNCERTAIN_ANSWERS
+
 
 AIQuestionBase = declarative_base()
 
@@ -81,8 +83,10 @@ def create_question(
     session_id,
     requester_id,
     language="auto",
+    question_text=None,
+    answer_text=None,
 ):
-    if language not in ("en", "fr", "auto"):
+    if language not in SUPPORTED_LANGUAGES:
         raise ValueError("Unsupported language")
 
     question = AIQuestion(
@@ -90,7 +94,9 @@ def create_question(
         session_id=session_id,
         requester_id=str(requester_id),
         language=language,
-        status="pending",
+        status="pending" if answer_text is None else "completed",
+        question_text=question_text,
+        answer_text=answer_text,
     )
 
     db.add(question)
@@ -125,39 +131,80 @@ def update_question(
     question_text=None,
     answer_text=None,
     error_message=None,
+    language=None,
+    expected_status=None,
 ):
-    if status not in (
-        "pending",
-        "processing",
-        "completed",
-        "failed",
-    ):
+    previous_statuses = {
+        "processing": ("pending", "processing"),
+        "completed": ("pending", "processing"),
+        "failed": ("pending", "processing"),
+    }
+    if status not in previous_statuses:
         raise ValueError("Invalid question status")
+    if language is not None and language not in SUPPORTED_LANGUAGES:
+        raise ValueError("Unsupported language")
+    prior = previous_statuses[status]
+    if expected_status is not None:
+        if expected_status not in prior:
+            raise ValueError("Invalid previous status")
+        prior = (expected_status,)
 
-    question = get_question(
-        db,
-        question_id=question_id,
-        requester_id=requester_id,
+    values = {"status": status}
+    for name, value in (
+        ("question_text", question_text), ("answer_text", answer_text),
+        ("error_message", error_message), ("language", language),
+    ):
+        if value is not None:
+            values[name] = value
+
+    result = db.execute(
+        update(AIQuestion)
+        .where(
+            AIQuestion.id == question_id,
+            AIQuestion.requester_id == str(requester_id),
+            AIQuestion.status.in_(prior),
+        )
+        .values(**values)
     )
-
-    if question is None:
-        raise ValueError("Question not found")
-
-    question.status = status
-
-    if question_text is not None:
-        question.question_text = question_text
-
-    if answer_text is not None:
-        question.answer_text = answer_text
-
-    if error_message is not None:
-        question.error_message = error_message
-
+    if not result.rowcount:
+        db.rollback()
+        if expected_status is not None:
+            return None
+        if get_question(db, question_id=question_id, requester_id=requester_id) is None:
+            raise ValueError("Question not found")
+        raise ValueError("Invalid question status transition")
     db.commit()
-    db.refresh(question)
+    return get_question(db, question_id=question_id, requester_id=requester_id)
 
-    return question
+
+def question_payload(question):
+    asked_at = question.created_at
+    if asked_at.tzinfo is None:
+        asked_at = asked_at.replace(tzinfo=timezone.utc)
+    return {
+        "id": question.id,
+        "session_id": question.session_id,
+        "question_text": question.question_text,
+        "language": question.language,
+        "status": question.status,
+        "asked_at": asked_at.astimezone(timezone.utc).isoformat(),
+        "error_message": question.error_message,
+    }
+
+
+def question_result_payload(question):
+    return {
+        "question": question_payload(question),
+        "answer": {
+            "question_id": question.id,
+            "answer_text": question.answer_text,
+            "language": question.language,
+            "status": question.status,
+            "is_uncertain": question.answer_text in UNCERTAIN_ANSWERS,
+            "audio_url": None,
+            "evidence": [],
+        },
+    }
 
 
 def recover_stale_questions(db, max_age_minutes=15):

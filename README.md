@@ -4,6 +4,7 @@ Flutter camera app, React family dashboard, and FastAPI API. Family viewing alwa
 requires a request and explicit camera-user approval. LiveKit credentials stay on
 the server. See [the API contracts](shared/api-contracts.md) and
 [the implementation and verification guide](shared/app-improvements.md).
+See [AI Assistant setup and verification](backend/AI_ASSISTANT.md) for voice and text questions.
 
 ## Run locally (PowerShell)
 
@@ -53,7 +54,8 @@ The migration command records applied revisions and can be rerun. It applies
 `001_existing_baseline` for users, sessions, and frames, `002_family_consent`
 for links and viewer grants, `003_frame_metadata` for dimensions, expiry, and
 the session/capture index, `004_frame_text` for OCR detections, and
-`005_frame_objects` for object detections.
+`005_frame_objects` for object detections, and `006_ai_questions` for saved
+questions and answers.
 `python seed_demo.py` remains optional for new demo accounts and refuses to
 replace existing accounts.
 

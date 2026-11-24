@@ -27,7 +27,7 @@ with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
     from models import CameraSession, Frame, User
 
 
-def test_environment(directory):
+def _test_environment(directory):
     return {
         "DATABASE_URL": f"sqlite:///{(directory / 'test.sqlite').as_posix()}",
         "LIVEKIT_URL": "ws://example.invalid",
@@ -48,7 +48,7 @@ def test_environment(directory):
 class FrameServiceConfigurationTests(unittest.TestCase):
     def setUp(self):
         self.directory = Path(self.enterContext(TemporaryDirectory()))
-        self.environ = test_environment(self.directory)
+        self.environ = _test_environment(self.directory)
         Path(self.environ["FRAME_STORAGE_ROOT"]).mkdir()
 
     def test_valid_configuration_is_accepted_without_credentials_in_repr(self):
@@ -204,7 +204,7 @@ class FrameServiceConfigurationTests(unittest.TestCase):
 class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
-        self.environ = test_environment(directory)
+        self.environ = _test_environment(directory)
         Path(self.environ["FRAME_STORAGE_ROOT"]).mkdir()
         self.settings = load_settings(self.environ)
         engine = create_engine(self.settings.database_url)

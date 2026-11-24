@@ -14,7 +14,7 @@ def make_dependencies():
     return {
         "requester_id": "user_001",
         "session_id": "session_001",
-        "db": object(),
+        "db": Mock(),
         "session_factory": Mock(),
         "authorize_session": Mock(),
         "storage_root": Path("test_storage"),
@@ -50,6 +50,7 @@ def test_voice_question_pipeline():
     assert kwargs["question"] == "What does the sign say?"
     assert kwargs["requester_id"] == "user_001"
     assert kwargs["session_id"] == "session_001"
+    assert kwargs["language"] == "en"
 
 
 def test_french_voice_question():

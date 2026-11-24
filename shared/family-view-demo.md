@@ -1,5 +1,5 @@
 See [app-improvements.md](app-improvements.md) for the latest app behavior,
-registration, persistence, verification, and missing voice backend. The setup and
+registration, persistence, verification, and voice question integration. The setup and
 consent details below remain relevant; use Settings and account on the direct
 camera screen to find Family sharing and Sign out.
 

@@ -2,6 +2,7 @@
 from functools import partial
 
 from sqlalchemy import DateTime, inspect, text
+from ai_question_store import AIQuestion
 from database import engine
 import models
 
@@ -34,6 +35,7 @@ REVISIONS = [
     ("003_frame_metadata", add_frame_metadata),
     ("004_frame_text", partial(create_tables, tables=(models.FrameText.__table__,))),
     ("005_frame_objects", partial(create_tables, tables=(models.FrameObject.__table__,))),
+    ("006_ai_questions", partial(create_tables, tables=(AIQuestion.__table__,))),
 ]
 
 def upgrade(target_engine=engine):
