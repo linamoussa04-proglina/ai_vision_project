@@ -6,6 +6,7 @@ from itertools import islice
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import List, Literal
+from voice_routes import create_voice_router
 
 from fastapi import FastAPI, Depends, HTTPException, File, Query, Request, UploadFile, status
 from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
@@ -29,7 +30,9 @@ from urllib.parse import urlparse
 import config  # Load backend/.env before importing modules that read configuration.
 import models, auth
 from authorized_frame_search import AuthorizedFrameSearchResult, search_authorized_frames
+import database
 from database import engine, get_db
+from ai_routes import create_ai_router
 from frame_access import available_frame_path, open_private_jpeg
 from frame_search import MAX_SEARCH_RESULTS
 
@@ -509,3 +512,27 @@ async def logout(user_id: str = Depends(auth.get_current_user), db: Session = De
     for session in sessions:
         await disconnect_viewers(session, db, user_filter=user_id)
     return {"status": "logged_out"}
+
+# AI Assistant routes - Member 3
+
+def create_ai_db_session():
+    """Create a database session when an AI request needs one."""
+    return database.SessionLocal()
+
+
+
+
+app.include_router(
+    create_ai_router(
+        authorize_session=viewable_session,
+        session_factory=create_ai_db_session,
+        storage_root=FRAME_STORAGE_ROOT,
+    )
+)
+app.include_router(
+    create_voice_router(
+        authorize_session=viewable_session,
+        session_factory=create_ai_db_session,
+        storage_root=FRAME_STORAGE_ROOT,
+    )
+)
