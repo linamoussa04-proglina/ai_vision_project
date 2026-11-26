@@ -1,6 +1,7 @@
 """SDK-independent receiver for one camera session."""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
@@ -9,7 +10,10 @@ from typing import Protocol
 
 from numpy import ndarray
 
-from .frame_selection import FrameSelector
+from backend.capture.frame_selection import FrameSelector
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -77,6 +81,7 @@ async def receive_frames(
     session_is_active: Callable[[], Awaitable[bool]],
     stop: asyncio.Event,
     selector: FrameSelector | None = None,
+    encode_redacted_jpeg: Callable[[ndarray], bytes] | None = None,
 ) -> None:
     """Receive until stopped, inactive, or disconnected.
 
@@ -88,6 +93,7 @@ async def receive_frames(
         if not await session_is_active() or stop.is_set():
             return
         last_sample = float("-inf")
+        redaction_failed = False
         async with connect_room() as room:
             if room.name != expected_room:
                 raise ValueError("Connected room does not match the camera session")
@@ -108,17 +114,34 @@ async def receive_frames(
                         if now - last_sample < 1.0:
                             continue
                         last_sample = now
-                        if selector is not None:
+                        pixels = None
+                        if selector is not None or encode_redacted_jpeg is not None:
                             try:
                                 pixels = frame.rgb_pixels
                             except ValueError:
                                 continue
-                            if not selector.select(pixels).keep:
+                        if selector is not None and not selector.select(pixels).keep:
+                            continue
+                        captured_at = datetime.now(timezone.utc)
+                        if encode_redacted_jpeg is not None:
+                            if pixels is None:
                                 continue
+                            try:
+                                jpeg_bytes = await asyncio.to_thread(encode_redacted_jpeg, pixels)
+                            except Exception:
+                                if not redaction_failed:
+                                    logger.warning("Skipping saved frames because face redaction failed")
+                                redaction_failed = True
+                                continue
+                            redaction_failed = False
+                            if stop.is_set():
+                                return
+                        else:
+                            jpeg_bytes = frame.jpeg_bytes
                         await _finish_save(save_frame(
                             session_id=session_id,
-                            captured_at=datetime.now(timezone.utc),
-                            jpeg_bytes=frame.jpeg_bytes,
+                            captured_at=captured_at,
+                            jpeg_bytes=jpeg_bytes,
                             width=frame.width,
                             height=frame.height,
                         ))

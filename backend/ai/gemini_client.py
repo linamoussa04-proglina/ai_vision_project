@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-load_dotenv(Path(__file__).resolve().parent / "ai_assistant" / ".env", override=False)
+load_dotenv(Path(__file__).resolve().parents[1] / "ai_assistant" / ".env", override=False)
 
 MODEL = "gemini-3.5-flash-lite"
 

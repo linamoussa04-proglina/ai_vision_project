@@ -16,10 +16,10 @@ from sqlalchemy.orm import sessionmaker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend.frame_cleanup import cleanup_expired_frames
-    from backend.object_storage import ObjectFrameUnavailableError, ObjectStorageError, save_object_results
+    from backend.frames.frame_cleanup import cleanup_expired_frames
+    from backend.enrichment.object_storage import ObjectFrameUnavailableError, ObjectStorageError, save_object_results
     from models import CameraSession, Frame, FrameObject
-    from object_detection import ObjectDetection
+    from backend.enrichment.object_detection import ObjectDetection
 
 
 NOW = datetime(2026, 11, 23, 12, tzinfo=timezone.utc)

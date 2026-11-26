@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from backend.speech_service import transcribe_audio
+from backend.ai.speech_service import transcribe_audio
 
 
 class FakeModels:

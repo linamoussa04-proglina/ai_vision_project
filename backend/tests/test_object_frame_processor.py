@@ -15,12 +15,12 @@ from sqlalchemy.orm import sessionmaker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend import object_frame_processor
-    from frame_storage import save_raw_frame
+    from backend.enrichment import object_frame_processor
+    from backend.frames.frame_storage import save_raw_frame
     from models import CameraSession, Frame, FrameObject, FrameText
-    from object_detection import ObjectDetection, YOLOInferenceError
-    from object_storage import ObjectFrameUnavailableError, ObjectStorageError
-    from ocr_storage import OCRDetection, save_ocr_results
+    from backend.enrichment.object_detection import ObjectDetection, YOLOInferenceError
+    from backend.enrichment.object_storage import ObjectFrameUnavailableError, ObjectStorageError
+    from backend.enrichment.ocr_storage import OCRDetection, save_ocr_results
 
 
 NOW = datetime(2026, 11, 23, 12, tzinfo=timezone.utc)

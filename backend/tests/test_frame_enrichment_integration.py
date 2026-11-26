@@ -16,16 +16,16 @@ from sqlalchemy import create_engine, event, select
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session, sessionmaker
 
-from backend.frame_processing_scheduler import FrameProcessingEvent, FrameProcessingScheduler
+from backend.enrichment.frame_processing_scheduler import FrameProcessingEvent, FrameProcessingScheduler
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend import object_frame_processor, ocr_frame_processor
-    from frame_access import open_private_jpeg
-    from frame_storage import save_raw_frame
+    from backend.enrichment import object_frame_processor, ocr_frame_processor
+    from backend.frames.frame_access import open_private_jpeg
+    from backend.frames.frame_storage import save_raw_frame
     from models import CameraSession, Frame, FrameObject, FrameText, User
-    from object_detection import YOLODetector
-    from ocr_processing import OCRProcessor
+    from backend.enrichment.object_detection import YOLODetector
+    from backend.enrichment.ocr_processing import OCRProcessor
 
 
 CAPTURED_AT = datetime(2026, 11, 23, 12, tzinfo=timezone.utc)

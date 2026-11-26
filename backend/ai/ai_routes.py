@@ -13,9 +13,9 @@ from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import auth
-from ai_question_service import MAX_QUESTION_CHARS, answer_session_question, validate_question
-from ai_question_store import create_question, question_result_payload
-from answer_language import resolve_answer_language
+from backend.ai.ai_question_service import MAX_QUESTION_CHARS, answer_session_question, validate_question
+from backend.ai.ai_question_store import create_question, question_result_payload
+from backend.ai.answer_language import resolve_answer_language
 from database import get_db
 
 

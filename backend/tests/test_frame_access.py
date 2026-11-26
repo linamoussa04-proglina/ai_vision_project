@@ -9,7 +9,7 @@ from unittest.mock import patch
 from PIL import Image
 from sqlalchemy import Column, DateTime, MetaData, Table, create_engine, select
 
-from backend.frame_access import available_frame_path, is_expired, resolve_private_jpeg
+from backend.frames.frame_access import available_frame_path, is_expired, resolve_private_jpeg
 
 
 class FrameAccessTests(unittest.TestCase):

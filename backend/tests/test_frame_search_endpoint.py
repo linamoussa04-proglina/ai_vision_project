@@ -3,6 +3,8 @@
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
+from PIL import Image
+
 from backend.tests import test_search_image_integration as search_fixture
 
 
@@ -106,6 +108,43 @@ class FrameSearchEndpointTests(search_fixture.SearchImageIntegrationTests):
                 response = self.search(token=token, limit=value)
                 self.assertEqual(response.status, 422)
                 self.assertEqual(response.json()["detail"][0]["loc"], ["query", "limit"])
+
+    def test_dashboard_highlights_keep_changes_and_group_similar_frames(self):
+        from backend.tests.test_search_image_integration import SESSION_ID
+
+        captured = (self.now - timedelta(minutes=1)).replace(tzinfo=None)
+        with Image.new("RGB", (16, 12), "blue") as image:
+            image.save(self.root / "changed.jpg", format="JPEG")
+        with self.sessions.begin() as db:
+            db.add_all([
+                self.frame("similar", ocr_text="  entr\u00e9e  ", captured_at=captured - timedelta(seconds=1)),
+                self.frame("scene-change", ocr_text="entr\u00e9e", image_path="changed.jpg",
+                           captured_at=captured - timedelta(seconds=2)),
+                self.frame("text-change", ocr_text="EXIT", image_path="changed.jpg",
+                           captured_at=captured - timedelta(seconds=3)),
+            ])
+            db.flush()
+            db.add_all([
+                search_fixture.FrameObject(
+                    frame_id=frame_id, detection_index=0, label="Bottle", confidence=0.9,
+                    bounding_box=[0, 0, 8, 8], detector="yolo",
+                )
+                for frame_id in ("similar", "scene-change", "text-change")
+            ])
+
+        path = f"/api/sessions/{SESSION_ID}/frames"
+        token = self.token("family")
+        response = self.search(token=token, path=path, include_highlights="true")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers[b"cache-control"], b"private, no-store")
+        frames = {frame["id"]: frame for frame in response.json()["frames"]}
+        self.assertEqual(set(frames), {"latest", "similar", "scene-change", "text-change", "older"})
+        self.assertEqual(frames["similar"]["highlight_id"], "latest")
+        self.assertEqual(frames["scene-change"]["highlight_id"], "scene-change")
+        self.assertEqual(frames["text-change"]["highlight_id"], "text-change")
+        self.assertEqual(frames["latest"]["object_labels"], ["Bottle"])
+        self.assertEqual(frames["text-change"]["ocr_snippet"], "EXIT")
+        self.assertEqual(self.search(token=self.token("unrelated"), path=path, include_highlights="true").status, 404)
 
     def test_unknown_metadata_stays_null_and_sorts_last(self):
         with self.sessions.begin() as db:

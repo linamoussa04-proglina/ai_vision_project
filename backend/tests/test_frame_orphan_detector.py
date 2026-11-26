@@ -14,7 +14,7 @@ from sqlalchemy.orm import sessionmaker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend.frame_orphan_detector import _referenced_keys, detect_frame_orphans
+    from backend.frames.frame_orphan_detector import _referenced_keys, detect_frame_orphans
     from models import Frame
 
 
@@ -109,7 +109,7 @@ class FrameOrphanDetectorTests(unittest.TestCase):
             )
             entries = MagicMock()
             entries.__enter__.return_value = iter([entry])
-            with patch("backend.frame_orphan_detector.os.scandir", return_value=entries):
+            with patch("backend.frames.frame_orphan_detector.os.scandir", return_value=entries):
                 report = self.scan(session_factory=sessions)
             entry.stat.assert_called_once_with(follow_symlinks=False)
         else:
@@ -122,7 +122,7 @@ class FrameOrphanDetectorTests(unittest.TestCase):
     def test_linked_root_is_rejected_before_enumeration(self):
         with (
             patch.object(type(self.root), "lstat", autospec=True) as lstat,
-            patch("backend.frame_orphan_detector.os.scandir") as scandir,
+            patch("backend.frames.frame_orphan_detector.os.scandir") as scandir,
         ):
             lstat.side_effect = lambda path: SimpleNamespace(
                 st_mode=stat.S_IFLNK if path == self.root else stat.S_IFDIR,
@@ -156,7 +156,7 @@ class FrameOrphanDetectorTests(unittest.TestCase):
             sizes.append(len(keys))
             return _referenced_keys(session_factory, keys)
 
-        with patch("backend.frame_orphan_detector._referenced_keys", side_effect=observe):
+        with patch("backend.frames.frame_orphan_detector._referenced_keys", side_effect=observe):
             report = self.scan(batch_size=2)
         self.assertEqual(sizes, [2, 2, 1])
         self.assertEqual(report.orphan_candidates, 5)

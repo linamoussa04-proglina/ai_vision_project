@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 from PIL import Image
 
-from backend.object_detection import (
+from backend.enrichment.object_detection import (
     InvalidImageError, ObjectDetection, YOLODetector, YOLOInferenceError, YOLOModelLoadError,
 )
 

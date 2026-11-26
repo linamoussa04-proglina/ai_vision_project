@@ -15,8 +15,8 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
 os.environ.setdefault("DATABASE_URL", "sqlite://")
 
-import ai_question_service as service
-from frame_evidence import FrameEvidence
+import backend.ai.ai_question_service as service
+from backend.frames.frame_evidence import FrameEvidence
 
 
 def make_test_frame(frame_id, captured_at):

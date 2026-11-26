@@ -11,14 +11,14 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
-from backend.ai_evidence_adapter import (
+from backend.ai.ai_evidence_adapter import (
     AIEvidenceInput, EvidenceBudgetExceeded, UntrustedObservations, build_ai_evidence_input,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend.frame_evidence import FrameEvidence
-    from frame_evidence import FrameEvidence as WorkerFrameEvidence
+    from backend.frames.frame_evidence import FrameEvidence
+    from backend.frames.frame_evidence import FrameEvidence as WorkerFrameEvidence
 
 
 CAPTURED = datetime(2026, 11, 23, 12, 10, tzinfo=timezone.utc)
@@ -185,10 +185,10 @@ class AIEvidenceAdapterTests(unittest.TestCase):
 import sys
 
 for name in ('fastapi', 'sqlalchemy', 'PIL', 'livekit', 'google', 'database',
-             'frame_evidence', 'backend.frame_evidence'):
+             'backend.frames.frame_evidence'):
     sys.modules[name] = None
 
-from backend.ai_evidence_adapter import build_ai_evidence_input
+from backend.ai.ai_evidence_adapter import build_ai_evidence_input
 
 result = build_ai_evidence_input('Where am I?', [], max_question_chars=20,
                                  max_frames=1, max_total_jpeg_bytes=1)

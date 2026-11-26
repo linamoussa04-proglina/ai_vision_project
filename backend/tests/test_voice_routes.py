@@ -17,11 +17,11 @@ sys.path.insert(0, str(BACKEND_DIR))
 os.environ.setdefault("DATABASE_URL", "sqlite://")
 os.environ.setdefault("JWT_SECRET_KEY", "offline-voice-route-test-signing-secret")
 
-import voice_routes
+import backend.ai.voice_routes as voice_routes
 
 from auth import get_current_user
-from ai_question_store import AIQuestionBase
-from voice_routes import create_voice_router
+from backend.ai.ai_question_store import AIQuestionBase
+from backend.ai.voice_routes import create_voice_router
 
 
 @pytest.fixture

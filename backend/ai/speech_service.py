@@ -6,8 +6,8 @@ from itertools import count
 
 from google.genai import types
 
-from answer_language import SUPPORTED_LANGUAGES
-from gemini_client import MODEL, gemini_connection
+from backend.ai.answer_language import SUPPORTED_LANGUAGES
+from backend.ai.gemini_client import MODEL, gemini_connection
 
 MAX_AUDIO_BYTES = 5_000_000
 

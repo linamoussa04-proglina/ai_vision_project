@@ -21,13 +21,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.schema import CreateColumn, CreateIndex, CreateTable
 
-from backend.frame_access import is_expired
+from backend.frames.frame_access import is_expired
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
     import migrate
-    from backend.frame_cleanup import cleanup_expired_frames
-    from frame_storage import FrameStorageError, save_raw_frame
+    from backend.frames.frame_cleanup import cleanup_expired_frames
+    from backend.frames.frame_storage import FrameStorageError, save_raw_frame
     from models import CameraSession, Frame, FrameObject, FrameText, User
 
 

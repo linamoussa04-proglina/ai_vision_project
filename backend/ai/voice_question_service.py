@@ -4,9 +4,9 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
-from ai_question_service import answer_session_question, validate_question
-from answer_language import SUPPORTED_LANGUAGES, resolve_answer_language
-from speech_service import MAX_AUDIO_BYTES, transcribe_audio
+from backend.ai.ai_question_service import answer_session_question, validate_question
+from backend.ai.answer_language import SUPPORTED_LANGUAGES, resolve_answer_language
+from backend.ai.speech_service import MAX_AUDIO_BYTES, transcribe_audio
 
 
 def process_voice_question(

@@ -7,7 +7,7 @@ import pytest
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
 
-from voice_question_service import process_voice_question
+from backend.ai.voice_question_service import process_voice_question
 
 
 def make_dependencies():

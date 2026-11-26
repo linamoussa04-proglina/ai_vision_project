@@ -9,13 +9,14 @@ from time import monotonic
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from frame_storage import SavedRawFrame, save_raw_frame
+from backend.frames.frame_storage import SavedRawFrame, save_raw_frame
 from models import CameraSession, User
 
-from .frame_processing_scheduler import FrameProcessingScheduler
-from .frame_receiver import receive_frames
-from .frame_selection import DEFAULT_DUPLICATE_THRESHOLD, DEFAULT_MIN_SHARPNESS, FrameSelector
-from .livekit_frame_adapter import LiveKitFrameAdapter
+from backend.capture.face_redaction import FaceRedactor
+from backend.enrichment.frame_processing_scheduler import FrameProcessingScheduler
+from backend.capture.frame_receiver import receive_frames
+from backend.capture.frame_selection import DEFAULT_DUPLICATE_THRESHOLD, DEFAULT_MIN_SHARPNESS, FrameSelector
+from backend.capture.livekit_frame_adapter import LiveKitFrameAdapter
 
 
 async def run_camera_session(
@@ -85,4 +86,5 @@ async def run_camera_session(
         session_is_active=session_is_active,
         stop=stop,
         selector=FrameSelector(minimum_sharpness=minimum_sharpness, duplicate_threshold=duplicate_threshold),
+        encode_redacted_jpeg=FaceRedactor().encode_jpeg,
     )

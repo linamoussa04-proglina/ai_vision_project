@@ -13,7 +13,7 @@ from sqlalchemy.pool import StaticPool
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
 
-from ai_question_store import (
+from backend.ai.ai_question_store import (
     AIQuestionBase,
     create_question,
     get_question,

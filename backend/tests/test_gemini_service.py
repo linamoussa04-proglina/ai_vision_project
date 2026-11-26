@@ -3,13 +3,13 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 import pytest
 
-from backend.ai_evidence_adapter import (
+from backend.ai.ai_evidence_adapter import (
     AIEvidenceInput,
     AIFrameInput,
     UntrustedObservations,
 )
 
-from backend.gemini_service import VisualResponse, answer_from_evidence
+from backend.ai.gemini_service import VisualResponse, answer_from_evidence
 
 
 class FakeModels:

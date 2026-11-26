@@ -9,7 +9,7 @@ from livekit import rtc
 import numpy as np
 from PIL import Image
 
-from .frame_receiver import JpegFrame, PublishedTrack
+from backend.capture.frame_receiver import JpegFrame, PublishedTrack
 
 
 class _LazyJpegFrame(JpegFrame):

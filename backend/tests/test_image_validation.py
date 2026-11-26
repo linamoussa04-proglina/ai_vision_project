@@ -3,7 +3,7 @@ from io import BytesIO
 
 from PIL import Image
 
-from backend.image_validation import validate_jpeg
+from backend.frames.image_validation import validate_jpeg
 
 
 class ImageValidationTests(unittest.TestCase):

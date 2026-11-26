@@ -3,26 +3,29 @@ import os
 import sys
 import unittest
 from datetime import timedelta
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import numpy as np
 from livekit import rtc
 from PIL import Image
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
-from backend.frame_processing_scheduler import FrameProcessingEvent, FrameProcessingScheduler
-from backend.livekit_frame_adapter import LiveKitFrameAdapter
+from backend.enrichment.frame_processing_scheduler import FrameProcessingEvent, FrameProcessingScheduler
+from backend.capture.face_redaction import FaceRedactor
+from backend.capture.livekit_frame_adapter import LiveKitFrameAdapter
 from backend.tests.test_frame_selection import checkerboard
 from backend.tests.test_livekit_frame_adapter import MockRoom
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend.frame_worker import run_camera_session, save_raw_frame
-    from frame_storage import FrameStorageError
+    from backend.capture.frame_worker import run_camera_session, save_raw_frame
+    from backend.frames.frame_storage import FrameStorageError
     from models import CameraSession, Frame, User
 
 
@@ -121,6 +124,33 @@ class FrameWorkerTests(unittest.IsolatedAsyncioTestCase):
         stream.aclose.assert_awaited_once()
         self.assert_room_released()
 
+    async def test_face_redaction_failure_never_writes_or_queues_the_frame(self):
+        self.publish()
+        self.stream(self.one_frame())
+        scheduler = Mock(spec_set=FrameProcessingScheduler)
+
+        with patch.object(FaceRedactor, "encode_jpeg", side_effect=RuntimeError("Detector failed")):
+            with self.assertLogs("backend.capture.frame_receiver", level="WARNING"):
+                await asyncio.wait_for(self.run_worker(processing_scheduler=scheduler), 5)
+
+        self.assert_no_frame()
+        scheduler.offer.assert_not_called()
+        self.assert_room_released()
+
+    def test_blurs_detected_region_before_encoding(self):
+        pixels = np.indices((360, 640)).sum(axis=0) % 2 * 255
+        pixels = np.repeat(pixels[:, :, None], 3, axis=2).astype(np.uint8)
+        detector = Mock()
+        detector.detect.return_value = (1, np.array([[100, 100, 80, 80]], dtype=np.float32))
+        redactor = FaceRedactor()
+        redactor._detector = detector
+
+        with Image.open(BytesIO(redactor.encode_jpeg(pixels))) as jpeg:
+            saved = np.asarray(jpeg)
+        self.assertLess(saved[110:170, 110:170].std(), 5)
+        self.assertGreater(saved[20:80, 20:80].std(), 100)
+        self.assertGreater(pixels[110:170, 110:170].std(), 100)
+
     async def test_confirmed_save_offers_the_committed_frame_id(self):
         self.publish()
         stream = self.stream(self.one_frame())
@@ -139,7 +169,7 @@ class FrameWorkerTests(unittest.IsolatedAsyncioTestCase):
 
         scheduler = Mock(spec_set=FrameProcessingScheduler)
         scheduler.offer.side_effect = check_offer
-        with patch("backend.frame_worker.save_raw_frame", side_effect=track_save):
+        with patch("backend.capture.frame_worker.save_raw_frame", side_effect=track_save):
             await asyncio.wait_for(self.run_worker(processing_scheduler=scheduler), 5)
 
         scheduler.offer.assert_called_once_with(completed_saves[0].id)
@@ -213,7 +243,7 @@ class FrameWorkerTests(unittest.IsolatedAsyncioTestCase):
         stream = self.stream(frames())
         scheduler.start()
         try:
-            with patch("backend.frame_worker.monotonic", side_effect=range(4)):
+            with patch("backend.capture.frame_worker.monotonic", side_effect=range(4)):
                 await asyncio.wait_for(self.run_worker(processing_scheduler=scheduler), 5)
             self.assertEqual([event.kind for event in events], [
                 "admitted", "duplicate", "admitted", "queue_full", "queue_full",
@@ -266,7 +296,7 @@ class FrameWorkerTests(unittest.IsolatedAsyncioTestCase):
             accepted.append((session_id, selector.select(image).keep))
             self.assertEqual(selector.select(image).reason, "near_duplicate")
 
-        with patch("backend.frame_worker.receive_frames", side_effect=observe_selection):
+        with patch("backend.capture.frame_worker.receive_frames", side_effect=observe_selection):
             await self.run_worker("session")
             await self.run_worker("second")
         self.assertEqual(accepted, [("session", True), ("second", True)])

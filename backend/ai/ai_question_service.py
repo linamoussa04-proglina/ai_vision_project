@@ -2,11 +2,11 @@
 
 from pathlib import Path
 
-from ai_evidence_adapter import build_ai_evidence_input
-from answer_language import resolve_answer_language
-from authorized_frame_search import search_authorized_frames
-from frame_evidence import load_frame_evidence
-from gemini_service import MAX_FRAMES, MAX_JPEG_BYTES, answer_from_evidence
+from backend.ai.ai_evidence_adapter import build_ai_evidence_input
+from backend.ai.answer_language import resolve_answer_language
+from backend.frames.authorized_frame_search import search_authorized_frames
+from backend.frames.frame_evidence import load_frame_evidence
+from backend.ai.gemini_service import MAX_FRAMES, MAX_JPEG_BYTES, answer_from_evidence
 
 MAX_QUESTION_CHARS = 500
 

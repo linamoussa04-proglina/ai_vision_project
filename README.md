@@ -66,6 +66,13 @@ to camera tracks in eligible active sessions, selects informative frames, saves
 private JPEGs and frame metadata, and runs retention cleanup. The API provides
 authenticated frame search and protected JPEG retrieval.
 
+Before encoding a saved JPEG, the worker runs the bundled
+[OpenCV Zoo YuNet detector](https://github.com/opencv/opencv_zoo/tree/47534e27c9851bb1128ccc0102f1145e27f23f98/models/face_detection_yunet)
+locally and blurs detected faces. A redaction error skips that frame. OCR,
+YOLO, dashboard images, and AI evidence all read the resulting JPEG. This
+applies to new saved frames. Previously saved JPEGs and the direct LiveKit
+stream can still show faces. The detector can miss faces.
+
 ```powershell
 .\.venv\Scripts\python.exe -m backend.run_frame_worker
 ```

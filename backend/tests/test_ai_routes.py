@@ -20,7 +20,7 @@ sys.path.insert(0, str(BACKEND_DIR))
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-import ai_routes
+import backend.ai.ai_routes as ai_routes
 
 
 def make_test_client(monkeypatch, answer="The sign says EXIT."):

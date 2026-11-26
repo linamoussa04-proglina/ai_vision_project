@@ -6,13 +6,16 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 
-from ai_question_store import create_question, get_question, question_payload, question_result_payload, update_question
-from ai_routes import PrivateQuestionRoute, require_question_access
-from answer_language import SUPPORTED_LANGUAGES
+from backend.ai.ai_question_store import (
+    create_question, get_question, list_session_questions,
+    question_payload, question_result_payload, update_question,
+)
+from backend.ai.ai_routes import PrivateQuestionRoute, require_question_access
+from backend.ai.answer_language import SUPPORTED_LANGUAGES
 from auth import get_current_user
 from database import get_db
-from speech_service import MAX_AUDIO_BYTES, is_m4a_recording
-from voice_question_service import process_voice_question
+from backend.ai.speech_service import MAX_AUDIO_BYTES, is_m4a_recording
+from backend.ai.voice_question_service import process_voice_question
 
 
 MAX_FORM_BYTES = MAX_AUDIO_BYTES + 16_384
@@ -149,6 +152,18 @@ def create_voice_router(*, authorize_session, session_factory, storage_root, cli
             process_saved_question, question["id"], requester_id, session_id, language, audio_bytes,
         )
         return question
+
+    @router.get("/api/sessions/{session_id}/questions")
+    def read_session_questions(
+        session_id: str,
+        requester_id: str = Depends(get_current_user),
+        db=Depends(get_db),
+    ):
+        session = authorize_session(session_id, requester_id, db)
+        if session is None:
+            raise HTTPException(404, "Session not found")
+        questions = list_session_questions(db, session_id=session_id, requester_id=session.user_id)
+        return {"questions": [question_result_payload(question) for question in questions]}
 
     @router.get("/api/questions/{question_id}")
     def read_question(

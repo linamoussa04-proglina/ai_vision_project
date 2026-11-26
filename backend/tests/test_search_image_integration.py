@@ -22,8 +22,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend.authorized_frame_search import search_authorized_frames
-    from frame_search import MAX_SEARCH_RESULTS
+    from backend.frames.authorized_frame_search import search_authorized_frames
+    from backend.frames.frame_search import MAX_SEARCH_RESULTS
     from models import CameraSession, FamilyLink, Frame, FrameObject, User
 
 

@@ -22,14 +22,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("DATABASE_URL", "sqlite://")
 
 import auth
-import ai_routes
+import backend.ai.ai_routes as ai_routes
 import migrate
-import voice_routes
-from ai_question_store import AIQuestion
-from ai_routes import create_ai_router
-from gemini_service import VisualResponse
+import backend.ai.voice_routes as voice_routes
+from backend.ai.ai_question_store import AIQuestion, create_question
+from backend.ai.ai_routes import create_ai_router
+from backend.ai.gemini_service import VisualResponse
 from models import CameraSession, FamilyLink, Frame, FrameObject, User
-from voice_routes import create_voice_router
+from backend.ai.voice_routes import create_voice_router
 
 
 AUDIO_PATH = "/api/sessions/camera/questions/audio"
@@ -195,6 +195,38 @@ def test_flutter_text_route_and_authenticated_status(api):
     assert api.client.get(path, headers=bearer()).status_code == 404
     with api.sessions.begin() as db:
         db.get(FamilyLink, "consent").status = "revoked"
+    assert api.client.get(path, headers=bearer("family")).status_code == 404
+
+
+def test_session_question_history_requires_current_consent(api):
+    with api.sessions() as db:
+        saved = create_question(
+            db, session_id="camera", requester_id="owner",
+            language="en", question_text=ENGLISH_QUESTION, answer_text=ENGLISH_ANSWER,
+        )
+        question_id = saved.id
+        create_question(
+            db, session_id="camera", requester_id="family",
+            language="en", question_text="Private viewer question", answer_text="Private viewer answer",
+        )
+        create_question(
+            db, session_id="other-camera", requester_id="other",
+            language="en", question_text="Other session question", answer_text="Other session answer",
+        )
+
+    path = "/api/sessions/camera/questions"
+    response = api.client.get(path, headers=bearer("family"))
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "private, no-store"
+    [result] = response.json()["questions"]
+    assert result["question"]["id"] == question_id
+    assert result["question"]["question_text"] == ENGLISH_QUESTION
+    assert result["answer"]["answer_text"] == ENGLISH_ANSWER
+    assert api.client.get(path, headers=bearer("other")).status_code == 404
+    assert api.client.get(path).status_code == 401
+
+    with api.sessions.begin() as db:
+        db.delete(db.get(FamilyLink, "consent"))
     assert api.client.get(path, headers=bearer("family")).status_code == 404
 
 

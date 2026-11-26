@@ -9,9 +9,9 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from frame_access import is_expired
+from backend.frames.frame_access import is_expired
 from models import Frame, FrameObject
-from object_detection import ObjectDetection
+from backend.enrichment.object_detection import ObjectDetection
 
 
 class ObjectFrameUnavailableError(LookupError):

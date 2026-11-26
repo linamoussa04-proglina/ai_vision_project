@@ -1,15 +1,19 @@
 """Opt-in Gemini smoke check with local, non-sensitive demo media."""
 
 import argparse
+import sys
 from io import BytesIO
 from pathlib import Path
 
 from PIL import Image
 
-from ai_evidence_adapter import AIEvidenceInput, AIFrameInput, UntrustedObservations
-from answer_language import resolve_answer_language
-from gemini_service import MAX_JPEG_BYTES, answer_from_evidence
-from speech_service import MAX_AUDIO_BYTES, is_m4a_recording, transcribe_audio
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from backend.ai.ai_evidence_adapter import AIEvidenceInput, AIFrameInput, UntrustedObservations
+from backend.ai.answer_language import resolve_answer_language
+from backend.ai.gemini_service import MAX_JPEG_BYTES, answer_from_evidence
+from backend.ai.speech_service import MAX_AUDIO_BYTES, is_m4a_recording, transcribe_audio
 
 
 def read_media(path, limit):

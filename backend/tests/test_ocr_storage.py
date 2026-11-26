@@ -17,12 +17,12 @@ from sqlalchemy.orm import sessionmaker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend.frame_cleanup import cleanup_expired_frames
-    from backend.ocr_storage import (
+    from backend.frames.frame_cleanup import cleanup_expired_frames
+    from backend.enrichment.ocr_storage import (
         OCRDetection, OCRFrameUnavailableError, OCRStorageError, save_ocr_results,
     )
     from models import CameraSession, Frame, FrameText
-    from ocr_processing import OCRResult
+    from backend.enrichment.ocr_processing import OCRResult
 
 
 NOW = datetime(2026, 11, 23, 12, tzinfo=timezone.utc)

@@ -35,7 +35,7 @@ const sessions: Record<string, Session> = {
   },
 };
 
-const frames: Frame[] = Array.from({ length: 10 }).map((_, i) => ({
+const frames = Array.from({ length: 10 }).map((_, i) => ({
   id: `frame_mock_${i.toString().padStart(3, '0')}`,
   captured_at: new Date(Date.now() - i * 5000).toISOString(),
   image_url: `https://picsum.photos/seed/f${i}/320/240`,
@@ -44,7 +44,7 @@ const frames: Frame[] = Array.from({ length: 10 }).map((_, i) => ({
   quality_score: 0.95 - i * 0.03,
   is_key_frame: i % 3 === 0,
   ocr_snippet: i % 3 === 0 ? `Mock OCR line ${i}` : null,
-}));
+})) satisfies Frame[];
 
 const questions: Question[] = [
   {

@@ -8,9 +8,9 @@ from unittest.mock import AsyncMock, Mock, patch
 from livekit import rtc
 from PIL import Image
 
-from backend.frame_receiver import receive_frames
-from backend.frame_selection import FrameSelector
-from backend.livekit_frame_adapter import LiveKitFrameAdapter, _LazyJpegFrame
+from backend.capture.frame_receiver import receive_frames
+from backend.capture.frame_selection import FrameSelector
+from backend.capture.livekit_frame_adapter import LiveKitFrameAdapter, _LazyJpegFrame
 
 
 class LiveKitFrameEncodingTests(unittest.TestCase):

@@ -1,8 +1,13 @@
 """Explicit versioned schema setup; run before starting the API. No startup DDL."""
+import sys
 from functools import partial
+from pathlib import Path
 
 from sqlalchemy import DateTime, inspect, text
-from ai_question_store import AIQuestion
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from backend.ai.ai_question_store import AIQuestion
 from database import engine
 import models
 

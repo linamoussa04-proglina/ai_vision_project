@@ -12,7 +12,7 @@ from sqlalchemy.orm import sessionmaker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend.frame_supervisor import supervise_sessions
+    from backend.capture.frame_supervisor import supervise_sessions
     from models import CameraSession
 
 
@@ -131,7 +131,7 @@ class FrameSupervisorTests(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("simulated failure")
 
         self.worker.side_effect = exit_early
-        with self.assertLogs("backend.frame_supervisor", level="WARNING") as logged:
+        with self.assertLogs("backend.capture.frame_supervisor", level="WARNING") as logged:
             supervisor = self.start_supervisor()
             await self.next_event(self.started)
             for attempt, intervals in enumerate((1, 2, 4, 8, 16, 16), start=1):

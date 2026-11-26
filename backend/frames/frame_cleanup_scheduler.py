@@ -11,7 +11,7 @@ from time import get_clock_info
 
 from sqlalchemy.orm import Session
 
-from .frame_cleanup import CleanupResult, cleanup_expired_frames
+from backend.frames.frame_cleanup import CleanupResult, cleanup_expired_frames
 
 
 logger = logging.getLogger(__name__)

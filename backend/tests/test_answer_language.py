@@ -7,7 +7,7 @@ import pytest
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
 
-from answer_language import (
+from backend.ai.answer_language import (
     get_language_instruction,
     get_fallback_answer,
     resolve_answer_language,

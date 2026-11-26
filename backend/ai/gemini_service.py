@@ -6,9 +6,9 @@ from typing import Literal
 from google.genai import types
 from pydantic import BaseModel, ValidationError
 
-from ai_evidence_adapter import AIEvidenceInput
-from answer_language import get_fallback_answer, get_language_instruction
-from gemini_client import MODEL, gemini_connection
+from backend.ai.ai_evidence_adapter import AIEvidenceInput
+from backend.ai.answer_language import get_fallback_answer, get_language_instruction
+from backend.ai.gemini_client import MODEL, gemini_connection
 
 MAX_FRAMES = 3
 MAX_JPEG_BYTES = 5_000_000

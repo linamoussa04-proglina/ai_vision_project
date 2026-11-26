@@ -17,6 +17,7 @@ both ownership of the question and current access to the session.
 | --- | --- | --- |
 | `POST /api/sessions/{session_id}/questions/audio` | Multipart `audio` with AAC in an M4A container, optional `language` | `202` and the question object with `status: "pending"` |
 | `GET /api/questions/{question_id}` | Bearer token | `200` with `{"question": {...}, "answer": {...}}` |
+| `GET /api/sessions/{session_id}/questions` | Bearer token and current session access | `200` with `{"questions": [{"question": {...}, "answer": {...}}]}` |
 | `POST /api/ask-text` | JSON `session_id`, `question_text`, optional `language` | `200` with saved `question` and `answer` objects. Flutter uses this route |
 | `POST /api/sessions/{session_id}/questions/text` | JSON `question`, optional `language` | `200` with `{"question": "...", "answer": "..."}` |
 
@@ -34,6 +35,8 @@ after checking the M4A container. Text questions allow up to 500 characters.
   Answer text is null while pending or when processing fails. `auto` resolves to
   `en` or `fr` after successful transcription. A failed transcription can
   leave `language: "auto"`.
+- Session history returns the camera owner's 100 most recent saved questions,
+  newest first. Approved family viewers lose access when approval is revoked.
 - The server responds with `401` for invalid authentication, `404` for
   inaccessible sessions or questions, `413` for oversized uploads, `415`
   for unsupported media, and a sanitized `502` when text-answer generation
@@ -105,6 +108,8 @@ saved counters when a frame is merely received. UI polls every three seconds and
 labels frames stale after ten seconds. Failed status polling must not imply live.
 
 GET /api/sessions/{id}/frames returns {"frames":[...]} (latest 100, newest first).
+The dashboard can set `include_highlights=true` to also receive each frame's
+`highlight_id` (the representative frame ID), `ocr_snippet`, and `object_labels`.
 Each frame: id, session_id, captured_at UTC, image_url, width, height. Dimensions
 are currently null for legacy rows; Member 2 supplies actual dimensions after migration.
 No fabricated quality/OCR values. Extra existing processing fields remain optional.

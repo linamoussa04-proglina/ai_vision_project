@@ -11,7 +11,7 @@ from sqlalchemy.orm import sessionmaker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend.worker_tokens import create_receiver_token
+    from backend.capture.worker_tokens import create_receiver_token
     from models import CameraSession, User
 
 

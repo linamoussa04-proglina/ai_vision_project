@@ -4,7 +4,7 @@
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
-from gemini_service import VisualResponse, answer_from_evidence
+from backend.ai.gemini_service import VisualResponse, answer_from_evidence
 
 
 class FakeModels:

@@ -17,13 +17,13 @@ from PIL import Image
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
-from backend.frame_processing_scheduler import FrameProcessingEvent, FrameProcessingScheduler
+from backend.enrichment.frame_processing_scheduler import FrameProcessingEvent, FrameProcessingScheduler
 from backend.run_frame_worker import ConfigurationError, _serve, load_settings, main, run_frame_service
 from backend.tests.test_livekit_frame_adapter import MockRoom
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend.frame_cleanup import cleanup_expired_frames
+    from backend.frames.frame_cleanup import cleanup_expired_frames
     from models import CameraSession, Frame, User
 
 
@@ -161,8 +161,8 @@ class FrameServiceConfigurationTests(unittest.TestCase):
         with (
             patch.dict(os.environ, self.environ),
             patch.dict(sys.modules, {"database": database}),
-            patch("backend.frame_supervisor.supervise_sessions", side_effect=supervisor),
-            patch("backend.frame_cleanup_scheduler.schedule_frame_cleanup", side_effect=scheduler),
+            patch("backend.capture.frame_supervisor.supervise_sessions", side_effect=supervisor),
+            patch("backend.frames.frame_cleanup_scheduler.schedule_frame_cleanup", side_effect=scheduler),
         ):
             self.assertEqual(main(), 0)
         self.assertEqual(order, ["scheduler", "supervisor", "dispose"])
@@ -514,7 +514,7 @@ class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
             return result
 
         self.enterContext(patch(
-            "backend.frame_cleanup_scheduler.cleanup_expired_frames", side_effect=observe_cleanup,
+            "backend.frames.frame_cleanup_scheduler.cleanup_expired_frames", side_effect=observe_cleanup,
         ))
         service = asyncio.create_task(self.run_service())
         self.addAsyncCleanup(self.finish_service, service)
@@ -576,8 +576,8 @@ class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     drained.set()
 
                 with (
-                    patch("backend.frame_supervisor.supervise_sessions", side_effect=fail if failing_task == "supervisor" else peer) as supervisor,
-                    patch("backend.frame_cleanup_scheduler.schedule_frame_cleanup", side_effect=fail if failing_task == "scheduler" else peer) as scheduler,
+                    patch("backend.capture.frame_supervisor.supervise_sessions", side_effect=fail if failing_task == "supervisor" else peer) as supervisor,
+                    patch("backend.frames.frame_cleanup_scheduler.schedule_frame_cleanup", side_effect=fail if failing_task == "scheduler" else peer) as scheduler,
                 ):
                     with self.assertRaises(RuntimeError) as raised:
                         await asyncio.wait_for(run_frame_service(
@@ -619,10 +619,10 @@ class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
             calls.append("retention")
 
         with (
-            patch("backend.frame_supervisor.supervise_sessions", side_effect=supervise),
-            patch("backend.frame_cleanup_scheduler.schedule_frame_cleanup", side_effect=cleanup),
-            patch("backend.worker_tokens.create_receiver_token", return_value="test-token") as token,
-            patch("backend.frame_worker.run_camera_session", side_effect=capture),
+            patch("backend.capture.frame_supervisor.supervise_sessions", side_effect=supervise),
+            patch("backend.frames.frame_cleanup_scheduler.schedule_frame_cleanup", side_effect=cleanup),
+            patch("backend.capture.worker_tokens.create_receiver_token", return_value="test-token") as token,
+            patch("backend.capture.frame_worker.run_camera_session", side_effect=capture),
         ):
             service = asyncio.create_task(self.run_service(scheduler_factory=factory))
             try:
@@ -648,8 +648,8 @@ class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
             return "test-token"
 
         with (
-            patch("backend.worker_tokens.create_receiver_token", side_effect=create_token),
-            patch("backend.frame_worker.run_camera_session") as capture,
+            patch("backend.capture.worker_tokens.create_receiver_token", side_effect=create_token),
+            patch("backend.capture.frame_worker.run_camera_session") as capture,
         ):
             service = asyncio.create_task(self.run_service())
             try:
@@ -673,8 +673,8 @@ class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 if phase == "construction":
                     factory.side_effect = startup_error
                 with (
-                    patch("backend.frame_supervisor.supervise_sessions") as supervisor,
-                    patch("backend.frame_cleanup_scheduler.schedule_frame_cleanup") as cleanup,
+                    patch("backend.capture.frame_supervisor.supervise_sessions") as supervisor,
+                    patch("backend.frames.frame_cleanup_scheduler.schedule_frame_cleanup") as cleanup,
                     self.assertRaises(RuntimeError) as raised,
                 ):
                     await self.run_service(scheduler_factory=factory)
@@ -702,7 +702,7 @@ class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     stop.set()
 
                 with (
-                    patch("backend.frame_supervisor.supervise_sessions", side_effect=supervise),
+                    patch("backend.capture.frame_supervisor.supervise_sessions", side_effect=supervise),
                     self.assertRaises(RuntimeError) as raised,
                 ):
                     await self.run_service(scheduler_factory=Mock(return_value=scheduler))
@@ -755,16 +755,16 @@ class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.dict(sys.modules, dict.fromkeys(("torch", "torchvision", "easyocr", "ultralytics"))),
             patch("backend.run_frame_worker.import_module", side_effect=AssertionError("unexpected model import")),
-            patch("backend.frame_processing_scheduler.FrameProcessingScheduler") as scheduler,
-            patch("backend.frame_supervisor.supervise_sessions", side_effect=supervise) as supervisor,
+            patch("backend.enrichment.frame_processing_scheduler.FrameProcessingScheduler") as scheduler,
+            patch("backend.capture.frame_supervisor.supervise_sessions", side_effect=supervise) as supervisor,
         ):
             await _serve(self.settings, self.sessions)
         scheduler.assert_not_called()
         supervisor.assert_awaited_once()
 
     async def test_enabled_entrypoint_builds_one_scheduler_with_production_processors(self):
-        from backend.object_detection import YOLODetector
-        from backend.ocr_processing import OCRProcessor
+        from backend.enrichment.object_detection import YOLODetector
+        from backend.enrichment.ocr_processing import OCRProcessor
 
         settings = load_settings(self.environ | self.configured_model_assets())
         reader = Mock()
@@ -801,12 +801,12 @@ class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "easyocr": SimpleNamespace(Reader=reader_type),
                 "ultralytics": SimpleNamespace(YOLO=model_type),
             }),
-            patch("backend.frame_processing_scheduler.FrameProcessingScheduler", return_value=scheduler) as constructor,
-            patch("backend.frame_supervisor.supervise_sessions", side_effect=supervise),
-            patch("backend.worker_tokens.create_receiver_token", return_value="test-token"),
-            patch("backend.frame_worker.run_camera_session", side_effect=capture),
-            patch("backend.ocr_frame_processor.process_stored_frame") as process_ocr,
-            patch("backend.object_frame_processor.process_stored_object_frame") as process_yolo,
+            patch("backend.enrichment.frame_processing_scheduler.FrameProcessingScheduler", return_value=scheduler) as constructor,
+            patch("backend.capture.frame_supervisor.supervise_sessions", side_effect=supervise),
+            patch("backend.capture.worker_tokens.create_receiver_token", return_value="test-token"),
+            patch("backend.capture.frame_worker.run_camera_session", side_effect=capture),
+            patch("backend.enrichment.ocr_frame_processor.process_stored_frame") as process_ocr,
+            patch("backend.enrichment.object_frame_processor.process_stored_object_frame") as process_yolo,
         ):
             service = asyncio.create_task(_serve(settings, self.sessions))
             try:
@@ -875,9 +875,9 @@ class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.subTest(message=message),
                 patch.dict(os.environ),
                 patch.dict(sys.modules, modules),
-                patch("backend.frame_processing_scheduler.FrameProcessingScheduler") as scheduler,
-                patch("backend.frame_supervisor.supervise_sessions") as supervisor,
-                patch("backend.frame_cleanup_scheduler.schedule_frame_cleanup") as cleanup,
+                patch("backend.enrichment.frame_processing_scheduler.FrameProcessingScheduler") as scheduler,
+                patch("backend.capture.frame_supervisor.supervise_sessions") as supervisor,
+                patch("backend.frames.frame_cleanup_scheduler.schedule_frame_cleanup") as cleanup,
                 self.assertRaisesRegex(ConfigurationError, message) as raised,
             ):
                 await _serve(settings, self.sessions)
@@ -901,8 +901,8 @@ class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     "easyocr": SimpleNamespace(Reader=Mock()) if ocr_enabled else None,
                     "ultralytics": None if ocr_enabled else SimpleNamespace(YOLO=Mock()),
                 }),
-                patch("backend.frame_processing_scheduler.FrameProcessingScheduler") as constructor,
-                patch("backend.frame_supervisor.supervise_sessions", side_effect=supervise),
+                patch("backend.enrichment.frame_processing_scheduler.FrameProcessingScheduler") as constructor,
+                patch("backend.capture.frame_supervisor.supervise_sessions", side_effect=supervise),
             ):
                 # Preserve the scheduler's synchronous start and asynchronous shutdown interface.
                 constructor.return_value = Mock(spec_set=FrameProcessingScheduler)

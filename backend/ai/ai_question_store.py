@@ -13,7 +13,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import declarative_base
 
-from answer_language import SUPPORTED_LANGUAGES, UNCERTAIN_ANSWERS
+from backend.ai.answer_language import SUPPORTED_LANGUAGES, UNCERTAIN_ANSWERS
 
 
 AIQuestionBase = declarative_base()
@@ -104,6 +104,16 @@ def create_question(
     db.refresh(question)
 
     return question
+
+
+def list_session_questions(db, *, session_id, requester_id):
+    return (
+        db.query(AIQuestion)
+        .filter_by(session_id=session_id, requester_id=str(requester_id))
+        .order_by(AIQuestion.created_at.desc(), AIQuestion.id.desc())
+        .limit(100)
+        .all()
+    )
 
 
 def get_question(

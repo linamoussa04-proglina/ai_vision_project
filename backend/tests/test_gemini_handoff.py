@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from backend.ai_evidence_adapter import build_ai_evidence_input
-from backend.gemini_service import VisualResponse, answer_from_evidence
+from backend.ai.ai_evidence_adapter import build_ai_evidence_input
+from backend.ai.gemini_service import VisualResponse, answer_from_evidence
 
 
 # Member 2's frame_evidence.py uses backend-local imports
@@ -18,7 +18,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
 
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend.frame_evidence import FrameEvidence
+    from backend.frames.frame_evidence import FrameEvidence
 
 
 class FakeModels:
