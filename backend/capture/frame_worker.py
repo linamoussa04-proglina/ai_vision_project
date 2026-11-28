@@ -17,6 +17,12 @@ from backend.enrichment.frame_processing_scheduler import FrameProcessingSchedul
 from backend.capture.frame_receiver import receive_frames
 from backend.capture.frame_selection import DEFAULT_DUPLICATE_THRESHOLD, DEFAULT_MIN_SHARPNESS, FrameSelector
 from backend.capture.livekit_frame_adapter import LiveKitFrameAdapter
+from backend.frames.image_preprocessing import LowLightCorrection
+
+
+# Capture rescue runs only after the original fails the sharpness check.
+_CAPTURE_LOW_LIGHT = LowLightCorrection(median_limit=85, upper_limit=150, gamma=0.65)
+_FRAME_REFRESH_SECONDS = 5.0
 
 
 async def run_camera_session(
@@ -75,6 +81,7 @@ async def run_camera_session(
             processing_scheduler.offer(saved.id)
         return saved
 
+    redactor = FaceRedactor()
     await receive_frames(
         session_id=session_id,
         expected_room=expected_room,
@@ -86,5 +93,8 @@ async def run_camera_session(
         session_is_active=session_is_active,
         stop=stop,
         selector=FrameSelector(minimum_sharpness=minimum_sharpness, duplicate_threshold=duplicate_threshold),
-        encode_redacted_jpeg=FaceRedactor().encode_jpeg,
+        encode_redacted_jpeg=redactor.encode_jpeg,
+        encode_rescued_jpeg=redactor.encode_rescued_jpeg,
+        low_light=_CAPTURE_LOW_LIGHT,
+        refresh_interval=_FRAME_REFRESH_SECONDS,
     )

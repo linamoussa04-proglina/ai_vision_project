@@ -227,8 +227,8 @@ class MultimediaPipelineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((self.root / row.image_path).read_bytes(), saved[-1][1])
             return real_offer(frame_id)
 
-        def select_frame(selector, pixels):
-            decision = real_select(selector, pixels)
+        def select_frame(selector, pixels, **kwargs):
+            decision = real_select(selector, pixels, **kwargs)
             decisions.append(decision)
             return decision
 

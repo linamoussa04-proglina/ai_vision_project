@@ -151,6 +151,25 @@ class FrameWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(saved[20:80, 20:80].std(), 100)
         self.assertGreater(pixels[110:170, 110:170].std(), 100)
 
+    def test_rescued_frame_blurs_regions_found_in_either_version(self):
+        pattern = (np.indices((240, 360)).sum(axis=0) % 2).astype(np.uint8)
+        original = np.repeat((20 + pattern * 40)[:, :, None], 3, axis=2)
+        corrected = np.repeat((40 + pattern * 140)[:, :, None], 3, axis=2)
+        detector = Mock()
+        detector.detect.side_effect = [
+            (1, np.array([[30, 30, 50, 50]], dtype=np.float32)),
+            (1, np.array([[210, 30, 50, 50]], dtype=np.float32)),
+        ]
+        redactor = FaceRedactor()
+        redactor._detector = detector
+
+        with Image.open(BytesIO(redactor.encode_rescued_jpeg(original, corrected))) as jpeg:
+            saved = np.asarray(jpeg)
+        self.assertEqual(detector.detect.call_count, 2)
+        self.assertLess(saved[40:70, 40:70].std(), 5)
+        self.assertLess(saved[40:70, 220:250].std(), 5)
+        self.assertGreater(saved[40:70, 130:160].std(), 50)
+
     async def test_confirmed_save_offers_the_committed_frame_id(self):
         self.publish()
         stream = self.stream(self.one_frame())

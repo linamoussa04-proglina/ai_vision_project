@@ -22,7 +22,7 @@ class FaceRedactor:
         # Each receiver owns its detector because setInputSize mutates it.
         return cv2.FaceDetectorYN.create(str(_MODEL), "", (320, 320), 0.55)
 
-    def encode_jpeg(self, pixels: np.ndarray) -> bytes:
+    def _face_regions(self, pixels: np.ndarray):
         cv2 = require_opencv()
         height, width = pixels.shape[:2]
         scale = min(1.0, _MAX_DETECTION_EDGE / max(width, height))
@@ -38,17 +38,28 @@ class FaceRedactor:
             raise RuntimeError("Face detection did not complete")
 
         if faces is not None:
-            pixels = pixels.copy()
             x_ratio, y_ratio = width / input_width, height / input_height
             for face in faces:
                 x, y, w, h = face[:4]
                 if not np.isfinite((x, y, w, h)).all() or w <= 0 or h <= 0:
                     raise ValueError("Invalid face detection bounds")
-                self._blur_region(pixels, x * x_ratio, y * y_ratio, w * x_ratio, h * y_ratio)
+                yield x * x_ratio, y * y_ratio, w * x_ratio, h * y_ratio
+
+    def encode_jpeg(self, pixels: np.ndarray, *, original: np.ndarray | None = None) -> bytes:
+        regions = list(self._face_regions(pixels))
+        if original is not None:
+            regions.extend(self._face_regions(original))
+        if regions:
+            pixels = pixels.copy()
+            for region in regions:
+                self._blur_region(pixels, *region)
 
         with Image.fromarray(pixels) as image, BytesIO() as output:
             image.save(output, format="JPEG")
             return output.getvalue()
+
+    def encode_rescued_jpeg(self, original: np.ndarray, corrected: np.ndarray) -> bytes:
+        return self.encode_jpeg(corrected, original=original)
 
     @staticmethod
     def _blur_region(pixels, x, y, width, height):

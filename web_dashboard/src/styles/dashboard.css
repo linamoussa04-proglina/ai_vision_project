@@ -40,7 +40,6 @@ select{font:inherit;min-height:48px;width:100%;padding:10px;border:1px solid var
 .frame-preview-button img { width: 100%; height: 100%; object-fit: contain; }
 .frame-card figcaption { padding: 12px; overflow-wrap: anywhere; }
 .frame-card time { font-size: 13px; color: var(--muted); }
-.frame-ocr { margin-top: 4px; white-space: pre-line; }
 .frame-gallery-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
 .frame-dialog {
   width: min(960px, calc(100% - 24px));

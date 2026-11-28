@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 from fastapi import HTTPException
@@ -35,6 +35,8 @@ def search_authorized_frames(
     object_label: str | None = None,
     limit: int = 50,
     clock: Callable[[], datetime] = _utc_now,
+    active_frame_max_age: timedelta | None = None,
+    question_at: datetime | None = None,
 ) -> list[AuthorizedFrameSearchResult]:
     """Authorize and search one session in the caller's database transaction.
 
@@ -51,6 +53,14 @@ def search_authorized_frames(
 
     if authorized_session is None or authorized_session.id != session_id:
         raise HTTPException(404, "Session not found")
+
+    if start_at is None and end_at is None:
+        if active_frame_max_age is not None and authorized_session.status == "active":
+            end_at = question_at if question_at is not None else clock()
+            start_at = end_at - active_frame_max_age
+            limit = 1
+        elif question_at is not None:
+            end_at = question_at
 
     frames = search_frames(
         db, authorized_session_ids={authorized_session.id}, start_at=start_at, end_at=end_at,

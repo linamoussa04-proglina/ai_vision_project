@@ -78,7 +78,6 @@ export default function QuestionHistory({ sessionId }: Props) {
                           {a.evidence.map((ev) => (
                             <div key={ev.frame_id} className="ev-item">
                               {ev.image_url && <img src={ev.image_url} alt="evidence" />}
-                              {ev.ocr_snippet && <small>{ev.ocr_snippet}</small>}
                             </div>
                           ))}
                         </div>

@@ -5,7 +5,11 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import numpy as np
+
 from backend.capture.frame_receiver import JpegFrame, PublishedTrack, receive_frames
+from backend.capture.frame_selection import FrameSelector
+from backend.frames.image_preprocessing import LowLightCorrection
 
 
 async def events(*items):
@@ -45,7 +49,7 @@ class FrameReceiverTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.closed.append("stream")
 
-    async def receive(self):
+    async def receive(self, **options):
         await receive_frames(
             session_id="session",
             expected_room="expected-room",
@@ -56,6 +60,7 @@ class FrameReceiverTests(unittest.IsolatedAsyncioTestCase):
             save_frame=self.save,
             session_is_active=self.active,
             stop=self.stop,
+            **options,
         )
 
     async def test_wrong_room_closes_connection_without_subscribing(self):
@@ -118,6 +123,57 @@ class FrameReceiverTests(unittest.IsolatedAsyncioTestCase):
         await self.receive()
         self.save.assert_awaited_once()
         self.assertEqual(self.closed, ["stream", "room"])
+
+    async def test_dark_frame_retries_sharpness_before_redaction_and_periodic_refresh(self):
+        stripes = np.tile([40, 40, 50, 50], (32, 8)).astype(np.uint8)
+        dark = np.repeat(stripes[:, :, None], 3, axis=2)
+        flat = np.full_like(dark, 40)
+        self.frames.side_effect = lambda: events(*(
+            SimpleNamespace(rgb_pixels=pixels, width=32, height=32)
+            for pixels in (flat, dark, dark, dark)
+        ))
+        self.clock.side_effect = [0, 1, 2, 6]
+        selector = FrameSelector(minimum_sharpness=100, duplicate_threshold=0.95)
+        self.assertEqual(selector.select(dark).reason, "blurry")
+        original_encoder = Mock()
+        rescued_encoder = Mock(return_value=b"redacted JPEG")
+        await self.receive(
+            selector=selector, low_light=LowLightCorrection(median_limit=85, upper_limit=150, gamma=0.65),
+            encode_redacted_jpeg=original_encoder, encode_rescued_jpeg=rescued_encoder, refresh_interval=5,
+        )
+        original_encoder.assert_not_called()
+        self.assertEqual(rescued_encoder.call_count, 2)
+        self.assertEqual(self.save.await_count, 2)
+        for call in rescued_encoder.call_args_list:
+            original, corrected = call.args
+            self.assertIs(original, dark)
+            self.assertTrue(np.all(corrected > dark))
+        for call in self.save.await_args_list:
+            self.assertEqual(call.kwargs["jpeg_bytes"], b"redacted JPEG")
+
+    async def test_stationary_soft_view_refreshes_without_moving_camera(self):
+        stripes = np.tile([120, 120, 128, 128], (32, 8)).astype(np.uint8)
+        soft = np.repeat(stripes[:, :, None], 3, axis=2)
+        flat = np.full_like(soft, 120)
+        selector = FrameSelector(minimum_sharpness=100, duplicate_threshold=0.95)
+        self.assertEqual(selector.select(soft).reason, "blurry")
+        self.assertEqual(selector.select(flat, refresh=True, allow_soft_refresh=True).reason, "blurry")
+        self.frames.side_effect = lambda: events(*(
+            SimpleNamespace(rgb_pixels=pixels, width=32, height=32)
+            for pixels in (flat, *(soft for _ in range(16)))
+        ))
+        self.clock.side_effect = range(17)
+        encoder = Mock(return_value=b"redacted JPEG")
+        sampled_at = []
+
+        async def save(**_):
+            sampled_at.append(self.clock.call_count - 1)
+
+        self.save.side_effect = save
+        await self.receive(selector=selector, encode_redacted_jpeg=encoder, refresh_interval=5)
+        self.assertEqual(sampled_at, [1, 6, 11, 16])
+        self.assertEqual(encoder.call_count, 4)
+        self.assertTrue(all(call.args[0] is soft for call in encoder.call_args_list))
 
     async def test_save_error_releases_resources(self):
         self.save.side_effect = OSError("save failed")

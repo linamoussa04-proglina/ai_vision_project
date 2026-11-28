@@ -145,6 +145,14 @@ class FrameServiceConfigurationTests(unittest.TestCase):
                 self.assertEqual(settings.yolo_enabled, flag == "FRAME_YOLO_ENABLED")
                 self.assertNotIn(model_path.name, repr(settings))
 
+    def test_ocr_preprocessing_defaults_off_and_validates_mode(self):
+        self.assertEqual(load_settings(self.environ).ocr_preprocessing, "off")
+        for mode in ("off", "on"):
+            settings = load_settings(self.environ | {"FRAME_OCR_PREPROCESSING": mode})
+            self.assertEqual(settings.ocr_preprocessing, mode)
+        with self.assertRaisesRegex(ConfigurationError, "FRAME_OCR_PREPROCESSING"):
+            load_settings(self.environ | {"FRAME_OCR_PREPROCESSING": "unknown"})
+
     def test_engine_disposal_follows_both_tasks_draining(self):
         database = SimpleNamespace(SessionLocal=Mock(), engine=Mock())
         order = []
@@ -764,9 +772,10 @@ class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_enabled_entrypoint_builds_one_scheduler_with_production_processors(self):
         from backend.enrichment.object_detection import YOLODetector
+        from backend.enrichment.ocr_preprocessing import OCRPreprocessor
         from backend.enrichment.ocr_processing import OCRProcessor
 
-        settings = load_settings(self.environ | self.configured_model_assets())
+        settings = load_settings(self.environ | self.configured_model_assets() | {"FRAME_OCR_PREPROCESSING": "on"})
         reader = Mock()
         reader_type = Mock(return_value=reader)
         model = Mock()
@@ -836,7 +845,9 @@ class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(ocr._get_reader(), reader)
         self.assertIs(detector._get_model(), model)
         inputs = {"frame_id": "saved-id", "session_factory": self.sessions, "storage_root": settings.storage_root}
-        process_ocr.assert_called_once_with(processor=ocr, **inputs)
+        preprocessor = process_ocr.call_args.kwargs["preprocessor"]
+        self.assertIsInstance(preprocessor, OCRPreprocessor)
+        process_ocr.assert_called_once_with(processor=ocr, preprocessor=preprocessor, **inputs)
         process_yolo.assert_called_once_with(detector=detector, **inputs)
         reader.readtext.assert_not_called()
         model.predict.assert_not_called()

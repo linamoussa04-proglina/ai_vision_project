@@ -60,8 +60,11 @@ class WorkerSettings:
     yolo_enabled: bool = False
     ocr_model_dir: Path | None = field(default=None, repr=False)
     yolo_checkpoint: Path | None = field(default=None, repr=False)
+    ocr_preprocessing: str = "off"
 
     def __post_init__(self) -> None:
+        if self.ocr_preprocessing not in ("off", "on"):
+            raise ConfigurationError("FRAME_OCR_PREPROCESSING must be off or on")
         if not isfinite(self.minimum_sharpness) or self.minimum_sharpness < 0:
             raise ConfigurationError("FRAME_MIN_SHARPNESS must be finite and nonnegative")
         if not 0 <= self.duplicate_threshold <= 1:
@@ -195,6 +198,7 @@ def load_settings(environ: Mapping[str, str]) -> WorkerSettings:
         minimum_sharpness=_selection_threshold(environ, "FRAME_MIN_SHARPNESS", DEFAULT_MIN_SHARPNESS),
         duplicate_threshold=_selection_threshold(environ, "FRAME_DUPLICATE_THRESHOLD", DEFAULT_DUPLICATE_THRESHOLD),
         ocr_enabled=ocr_enabled,
+        ocr_preprocessing=environ.get("FRAME_OCR_PREPROCESSING", "off").strip().lower(),
         yolo_enabled=yolo_enabled,
         ocr_model_dir=Path(_required(environ, "FRAME_OCR_MODEL_DIR")) if ocr_enabled else None,
         yolo_checkpoint=Path(_required(environ, "FRAME_YOLO_CHECKPOINT")) if yolo_enabled else None,
@@ -244,6 +248,7 @@ def _build_processing_scheduler(
     yolo_processor = None
     if ocr_model_dir is not None:
         from backend.enrichment.ocr_frame_processor import process_stored_frame
+        from backend.enrichment.ocr_preprocessing import OCRPreprocessor
         from backend.enrichment.ocr_processing import OCRProcessor
 
         try:
@@ -255,10 +260,12 @@ def _build_processing_scheduler(
         except Exception:
             raise ConfigurationError("EasyOCR could not initialize from FRAME_OCR_MODEL_DIR") from None
         ocr = OCRProcessor(reader=reader)
+        preprocessor = OCRPreprocessor() if settings.ocr_preprocessing == "on" else None
 
         def ocr_processor(frame_id: str) -> int:
             return process_stored_frame(
                 frame_id=frame_id, processor=ocr, session_factory=session_factory, storage_root=settings.storage_root,
+                preprocessor=preprocessor,
             )
 
     if yolo_checkpoint is not None:

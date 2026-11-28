@@ -73,6 +73,18 @@ YOLO, dashboard images, and AI evidence all read the resulting JPEG. This
 applies to new saved frames. Previously saved JPEGs and the direct LiveKit
 stream can still show faces. The detector can miss faces.
 
+If a dim frame fails the sharpness check, the worker retries once after
+brightening it. The corrected frame must pass the same sharpness threshold
+before the worker checks both versions for faces and saves the redacted JPEG.
+An otherwise usable duplicate can refresh the saved view every five seconds.
+If neither the original nor the corrected image meets the regular sharpness
+threshold, the first save and periodic refresh can use a softer frame that
+scores at least one quarter of that threshold. These frames still go through
+face redaction.
+Questions about an active session without an explicit time range use the newest
+saved frame captured within seven seconds before the request. Voice questions
+use upload arrival time so transcription delays do not change the selected view.
+
 ```powershell
 .\.venv\Scripts\python.exe -m backend.run_frame_worker
 ```
@@ -96,6 +108,7 @@ off by default, and OCR and YOLO can be enabled independently.
 | Setting | Required value or default |
 | --- | --- |
 | `FRAME_OCR_ENABLED` | Defaults to `false` |
+| `FRAME_OCR_PREPROCESSING` | Defaults to `off`. Set to `on` to brighten clearly underexposed OCR frames. |
 | `FRAME_OCR_MODEL_DIR` | Required with OCR enabled. Existing absolute local directory containing `craft_mlt_25k.pth` and `latin_g2.pth`. |
 | `FRAME_YOLO_ENABLED` | Defaults to `false` |
 | `FRAME_YOLO_CHECKPOINT` | Required with YOLO enabled. Existing absolute local path to a trusted `.pt` detection checkpoint. |
@@ -105,6 +118,21 @@ torchvision, and model weights. Real inference requires separately approved
 dependencies and trusted local weights. With enrichment enabled, the worker
 validates and initializes the selected models before capture. Startup uses local
 assets with automatic downloads and package installation disabled.
+
+When enabled, OCR preprocessing checks a small luminance preview and applies
+mild gamma correction in memory only to clearly underexposed frames. Each
+processing attempt makes one OCR call. The thresholds and gamma value are in
+`backend/enrichment/ocr_preprocessing.py`. Restart the frame worker after
+changing the setting or tuning values.
+
+Before enabling it by default, collect saved, face-redacted camera JPEGs with
+verified English and French transcripts, covering dark, unevenly lit, and
+normally lit scenes, including scenes with no text. Run `off` and `on`
+on the same frames with the same local model and hardware.
+Compare missed text, false positives, character error rate, and warmed-up OCR
+processing time by lighting group. Replay representative capture with the
+usual YOLO and question traffic. Compare save-to-searchable OCR latency,
+question response p95, and any enrichment jobs skipped under load.
 
 ### Dashboard and mobile app
 
@@ -130,9 +158,10 @@ Use HTTPS for deployed builds and a backend URL reachable from physical phones.
 The Android emulator's `10.0.2.2` address maps to the host. Explicit mock mode is
 available for previews, but registration never pretends to create a mock account.
 
-Create either account role on either platform. Camera accounts sign in on mobile;
-family accounts use the dashboard and request access under Family sharing. On the
-camera screen, open Settings and account > Family sharing to approve or revoke.
+Create camera and family accounts in the mobile app. Family account setup asks
+for the camera username and sends a pairing request. The camera user opens
+Settings and account > Family sharing to approve or revoke it. Family members
+use the same credentials to sign in to the dashboard.
 
 The app automatically starts the camera on entry when permission is already
 granted. Otherwise use Start Live Session. Stop and microphone are on that screen.

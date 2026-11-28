@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
+import numpy as np
 from PIL import Image
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.engine import URL
@@ -16,6 +17,9 @@ from sqlalchemy.orm import sessionmaker
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
     from backend.enrichment import ocr_frame_processor
+    from backend.enrichment.object_detection import YOLODetector
+    from backend.enrichment.object_frame_processor import process_stored_object_frame
+    from backend.enrichment.ocr_preprocessing import OCRPreprocessor
     from backend.frames.frame_storage import save_raw_frame
     from models import CameraSession, Frame, FrameText
     from backend.enrichment.ocr_processing import OCRProcessingError, OCRProcessor
@@ -120,6 +124,47 @@ class OCRFrameProcessorTests(unittest.TestCase):
         self.assertEqual(detections, [
             (self.saved.id, 0, "Entrée", 0.91, BOX), (self.saved.id, 1, "du musée", 0.8, SECOND_BOX),
         ])
+
+    def test_only_reliable_nonblank_detections_are_written_to_both_tables(self):
+        self.reader.readtext.return_value = [
+            (BOX, "p", 0.335),
+            (BOX, "  ", 0.99),
+            (BOX, "Entrée", 0.82),
+            (SECOND_BOX, "204", 0.65),
+        ]
+        self.assertEqual(self.process(), 2)
+        self.reader.readtext.assert_called_once()
+        frame, detections = self.stored_results()
+        self.assertEqual(frame.ocr_text, "Entrée 204")
+        self.assertEqual([row[2] for row in detections], ["Entrée", "204"])
+
+    def test_preprocessing_is_private_to_ocr_and_recognizes_once(self):
+        with Image.new("RGB", (16, 12), (30, 24, 18)) as source, BytesIO() as buffer:
+            source.save(buffer, format="JPEG")
+            self.jpeg = buffer.getvalue()
+        self.image.write_bytes(self.jpeg)
+        with Image.open(BytesIO(self.jpeg)) as original:
+            expected_bgr = np.asarray(original)[:, :, ::-1]
+
+        self.assertEqual(self.process(preprocessor=OCRPreprocessor()), 1)
+        self.reader.readtext.assert_called_once()
+        actual = self.reader.readtext.call_args.args[0]
+        self.assertEqual(actual.shape, expected_bgr.shape)
+        self.assertTrue(np.all(actual > expected_bgr))
+        self.assertEqual(self.stored_results()[1][0][-1], BOX)
+
+        model = Mock()
+        result = Mock(orig_shape=(12, 16))
+        for property_name in ("cls", "conf", "xyxy"):
+            getattr(result.boxes, property_name).tolist.return_value = []
+        model.predict.return_value = [result]
+        self.assertEqual(process_stored_object_frame(
+            frame_id=self.saved.id, storage_root=self.root, session_factory=self.sessions,
+            detector=YOLODetector(model), clock=lambda: self.now,
+        ), 0)
+        model.predict.assert_called_once()
+        np.testing.assert_array_equal(model.predict.call_args.kwargs["source"], expected_bgr)
+        self.assertEqual(self.image.read_bytes(), self.jpeg)
 
     def test_no_text_clears_prior_results_and_stores_empty_summary(self):
         self.process()

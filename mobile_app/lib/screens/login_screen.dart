@@ -13,9 +13,12 @@ class LoginScreen extends StatefulWidget {
 class _LoginScreenState extends State<LoginScreen> {
   final _userCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
+  final _cameraCtrl = TextEditingController();
   String _error = "";
+  String _notice = "";
   bool _loading = false;
   bool _registering = false;
+  bool _pairing = false;
   String _role = 'camera_user';
   bool _obscurePassword = true;
 
@@ -71,11 +74,41 @@ class _LoginScreenState extends State<LoginScreen> {
       await ApiClient.instance
           .register(_userCtrl.text.trim(), _passCtrl.text, role: _role);
       if (!mounted) return;
-      setState(() => _registering = false);
+      setState(() {
+        _registering = false;
+        _pairing = _role == 'family_member';
+      });
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text(_role == 'camera_user'
               ? 'Account created. Sign in to start your camera.'
-              : 'Family account created. Sign in on the family dashboard.')));
+              : 'Family account created. Request access below.')));
+    } catch (e) {
+      if (mounted) setState(() => _error = e.toString());
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _pair() async {
+    if (_cameraCtrl.text.trim().isEmpty) {
+      setState(() => _error = 'Enter the camera user’s username.');
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _error = '';
+      _notice = '';
+    });
+    try {
+      final link = await ApiClient.instance
+          .pairFamilyAccount(_userCtrl.text, _passCtrl.text, _cameraCtrl.text);
+      if (!mounted) return;
+      _passCtrl.clear();
+      setState(() {
+        _notice = link['status'] == 'approved'
+            ? 'Access approved. Sign in to the family dashboard.'
+            : 'The camera user must approve access in Family sharing. Use this account to sign in to the family dashboard.';
+      });
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
     } finally {
@@ -87,6 +120,7 @@ class _LoginScreenState extends State<LoginScreen> {
   void dispose() {
     _userCtrl.dispose();
     _passCtrl.dispose();
+    _cameraCtrl.dispose();
     super.dispose();
   }
 
@@ -95,6 +129,8 @@ class _LoginScreenState extends State<LoginScreen> {
     FocusScope.of(context).unfocus();
     if (_registering) {
       _register();
+    } else if (_pairing) {
+      _pair();
     } else {
       _login();
     }
@@ -139,14 +175,18 @@ class _LoginScreenState extends State<LoginScreen> {
                           child: Text(
                             _registering
                                 ? 'Create your account'
-                                : 'Welcome back',
+                                : _pairing
+                                    ? 'Set up family sharing'
+                                    : 'Welcome back',
                             style: theme.textTheme.headlineMedium,
                           )),
                       const SizedBox(height: 8),
                       Text(
                           _registering
                               ? 'Choose your account type to get started.'
-                              : 'Sign in to start your live camera session.',
+                              : _pairing
+                                  ? 'Enter your family account credentials and the camera user’s username.'
+                                  : 'Sign in to start your live camera session.',
                           style: theme.textTheme.bodyLarge),
                       const SizedBox(height: 24),
                       Container(
@@ -187,12 +227,14 @@ class _LoginScreenState extends State<LoginScreen> {
                                     ? AutofillHints.newPassword
                                     : AutofillHints.password
                               ],
-                              textInputAction: TextInputAction.done,
-                              onSubmitted: (_) => _submit(),
+                              textInputAction: _pairing
+                                  ? TextInputAction.next
+                                  : TextInputAction.done,
+                              onSubmitted: _pairing ? null : (_) => _submit(),
                               decoration: InputDecoration(
                                 labelText: 'Password',
                                 helperText: _registering
-                                    ? 'At least 8 characters; at most 72 UTF-8 bytes.'
+                                    ? 'At least 8 characters.'
                                     : null,
                                 helperMaxLines: 4,
                                 suffixIcon: IconButton(
@@ -209,6 +251,17 @@ class _LoginScreenState extends State<LoginScreen> {
                                 ),
                               ),
                             ),
+                            if (_pairing) ...[
+                              const SizedBox(height: 24),
+                              TextField(
+                                controller: _cameraCtrl,
+                                enabled: !_loading,
+                                autocorrect: false,
+                                decoration: const InputDecoration(
+                                    labelText: 'Camera username'),
+                                onSubmitted: (_) => _submit(),
+                              ),
+                            ],
                             if (_registering) ...[
                               const SizedBox(height: 24),
                               DropdownButtonFormField<String>(
@@ -251,15 +304,21 @@ class _LoginScreenState extends State<LoginScreen> {
                                   )),
                             ],
                             const SizedBox(height: 24),
+                            if (_notice.isNotEmpty)
+                              Semantics(liveRegion: true, child: Text(_notice)),
                             FilledButton(
                               onPressed: _loading ? null : _submit,
                               child: Text(_loading
                                   ? (_registering
                                       ? 'Creating account...'
-                                      : 'Signing in...')
+                                      : _pairing
+                                          ? 'Requesting access...'
+                                          : 'Signing in...')
                                   : (_registering
                                       ? 'Create account'
-                                      : 'Sign in')),
+                                      : _pairing
+                                          ? 'Request access'
+                                          : 'Sign in')),
                             ),
                             if (_loading) ...[
                               const SizedBox(height: 12),
@@ -268,7 +327,9 @@ class _LoginScreenState extends State<LoginScreen> {
                                   child: Text(
                                       _registering
                                           ? 'Creating your account. Please wait.'
-                                          : 'Signing you in. Please wait.',
+                                          : _pairing
+                                              ? 'Requesting access. Please wait.'
+                                              : 'Signing you in. Please wait.',
                                       textAlign: TextAlign.center)),
                             ],
                             const SizedBox(height: 12),
@@ -276,14 +337,33 @@ class _LoginScreenState extends State<LoginScreen> {
                               onPressed: _loading
                                   ? null
                                   : () => setState(() {
-                                        _registering = !_registering;
+                                        if (_pairing) {
+                                          _pairing = false;
+                                          _passCtrl.clear();
+                                        } else {
+                                          _registering = !_registering;
+                                        }
                                         _obscurePassword = true;
                                         _error = '';
+                                        _notice = '';
                                       }),
-                              child: Text(_registering
+                              child: Text(_registering || _pairing
                                   ? 'Back to sign in'
                                   : 'Create an account'),
                             ),
+                            if (!_registering && !_pairing)
+                              TextButton(
+                                onPressed: _loading
+                                    ? null
+                                    : () => setState(() {
+                                          _pairing = true;
+                                          _passCtrl.clear();
+                                          _error = '';
+                                          _notice = '';
+                                          _obscurePassword = true;
+                                        }),
+                                child: const Text('Set up family sharing'),
+                              ),
                           ],
                         )),
                       ),

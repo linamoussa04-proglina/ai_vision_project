@@ -1,5 +1,6 @@
 """Coordinate speech recognition and AI question answering."""
 
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -24,6 +25,7 @@ def process_voice_question(
     transcribe_fn=None,
     answer_fn=None,
     on_transcribed=None,
+    question_at: datetime | None = None,
 ):
     """Process a recorded question using authorized frames."""
     if not isinstance(audio_bytes, bytes) or not audio_bytes:
@@ -64,5 +66,6 @@ def process_voice_question(
         gemini_client=gemini_client,
         client_factory=client_factory,
         language=language,
+        question_at=question_at,
     )
     return {"question": question, "answer": answer, "language": language}

@@ -1,5 +1,6 @@
 """Connect authorized multimedia evidence to the AI assistant."""
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from backend.ai.ai_evidence_adapter import build_ai_evidence_input
@@ -9,6 +10,7 @@ from backend.frames.frame_evidence import load_frame_evidence
 from backend.ai.gemini_service import MAX_FRAMES, MAX_JPEG_BYTES, answer_from_evidence
 
 MAX_QUESTION_CHARS = 500
+LIVE_FRAME_MAX_AGE = timedelta(seconds=7)
 
 
 def validate_question(question):
@@ -36,9 +38,12 @@ def answer_session_question(
     end_at=None,
     ocr_query=None,
     object_label=None,
+    question_at: datetime | None = None,
 ):
     """Answer using evidence from an authorized session."""
 
+    if question_at is None:
+        question_at = datetime.now(timezone.utc)
     question = validate_question(question)
     language = resolve_answer_language(language, question)
 
@@ -54,6 +59,8 @@ def answer_session_question(
             ocr_query=ocr_query,
             object_label=object_label,
             limit=20,
+            active_frame_max_age=LIVE_FRAME_MAX_AGE,
+            question_at=question_at,
         )
     finally:
         db.rollback()
