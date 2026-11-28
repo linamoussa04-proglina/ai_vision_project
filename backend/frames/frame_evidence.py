@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from frame_access import available_frame_path, open_private_jpeg
+from backend.frames.frame_access import available_frame_path, open_private_jpeg
 from models import CameraSession, Frame, FrameObject
 
 

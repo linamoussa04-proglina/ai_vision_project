@@ -23,22 +23,26 @@ export interface Session {
 
 export interface Frame {
   id: string;
-  captured_at: string; // ISO UTC
+  captured_at: string | null; // ISO UTC
   image_url: string;
   width: number | null;
   height: number | null;
   quality_score?: number;
   is_key_frame?: boolean;
   ocr_snippet?: string | null;
+  highlight_id?: string;
+  object_labels?: string[];
 }
 
 export interface Question {
   id: string;
   session_id: string;
   question_text: string | null;
-  language: 'en' | 'fr' | 'ar';
+  language: 'en' | 'fr' | 'ar' | 'auto';
   status:
     | 'queued'
+    | 'pending'
+    | 'processing'
     | 'transcribing'
     | 'retrieving'
     | 'generating'
@@ -60,7 +64,7 @@ export interface EvidenceFrame {
 export interface Answer {
   question_id: string;
   question?: Question;
-  answer_text: string;
+  answer_text: string | null;
   language: string;
   is_uncertain: boolean;
   audio_url: string | null;
@@ -72,4 +76,9 @@ export interface ViewerToken {
   token: string;
   url: string;
   room_name: string;
+}
+
+export interface QuestionResult {
+  question: Question;
+  answer: Answer | null;
 }

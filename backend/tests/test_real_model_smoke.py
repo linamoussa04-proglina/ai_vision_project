@@ -82,7 +82,7 @@ class RealModelSmokeTests(unittest.TestCase):
         easyocr = self.load_dependency("easyocr")
         from PIL import Image, ImageDraw, ImageFont
 
-        from backend.ocr_processing import OCRProcessingError, OCRProcessor, OCRResult
+        from backend.enrichment.ocr_processing import OCRProcessingError, OCRProcessor, OCRResult
 
         try:
             reader = easyocr.Reader(
@@ -137,7 +137,7 @@ class RealModelSmokeTests(unittest.TestCase):
         image_module = self.load_dependency("PIL.Image")
         self.load_dependency("numpy")
         self.load_dependency("ultralytics")
-        from backend.object_detection import (
+        from backend.enrichment.object_detection import (
             ObjectDetection, YOLODetector, YOLOInferenceError, YOLOModelLoadError,
         )
 

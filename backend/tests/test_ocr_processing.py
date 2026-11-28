@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 from PIL import Image
 
-from backend.ocr_processing import OCRProcessingError, OCRProcessor, OCRResult
+from backend.enrichment.ocr_processing import OCRProcessingError, OCRProcessor, OCRResult
 
 
 class OCRProcessingTests(unittest.TestCase):

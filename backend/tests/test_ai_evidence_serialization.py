@@ -17,11 +17,11 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from backend.ai_evidence_adapter import AIEvidenceInput, build_ai_evidence_input
+from backend.ai.ai_evidence_adapter import AIEvidenceInput, build_ai_evidence_input
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend.frame_evidence import FrameEvidence
+    from backend.frames.frame_evidence import FrameEvidence
 
 
 MAX_JPEG_BYTES = 5_000_000

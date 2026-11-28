@@ -8,7 +8,7 @@ from urllib.parse import quote
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from frame_search import FrameSearchResult, search_frames
+from backend.frames.frame_search import FrameSearchResult, search_frames
 from models import CameraSession
 
 

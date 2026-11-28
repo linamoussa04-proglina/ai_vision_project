@@ -547,7 +547,7 @@ class StreamingContract(unittest.TestCase):
                     revisions = connection.execute(text("SELECT version FROM schema_revisions")).scalars().all()
                 self.assertCountEqual(revisions, [
                     "001_existing_baseline", "002_family_consent", "003_frame_metadata", "004_frame_text",
-                    "005_frame_objects",
+                    "005_frame_objects", "006_ai_questions",
                 ])
 
     def test_family_denied_for_stopped_session_and_logout_removes_viewer(self):

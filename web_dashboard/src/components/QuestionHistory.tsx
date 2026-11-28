@@ -1,38 +1,62 @@
 import { useEffect, useState } from 'react';
-import { fetchAnswer } from '../api/sessions';
-import type { Answer, Question } from '../types/api';
+import { fetchQuestions } from '../api/sessions';
+import type { QuestionResult } from '../types/api';
 
 interface Props {
-  questions: Question[];
-  loading?: boolean;
+  sessionId: string | null;
 }
 
-export default function QuestionHistory({ questions, loading }: Props) {
+export default function QuestionHistory({ sessionId }: Props) {
   const [open, setOpen] = useState<string | null>(null);
-  const [answers, setAnswers] = useState<Record<string, Answer>>({});
+  const [questions, setQuestions] = useState<QuestionResult[]>([]);
+  const [loading, setLoading] = useState(Boolean(sessionId));
+  const [unavailable, setUnavailable] = useState(false);
 
   useEffect(() => {
-    if (!open || answers[open]) return;
+    if (!sessionId) return;
     let cancelled = false;
-    fetchAnswer(open)
-      .then((a) => {
-        if (!cancelled) setAnswers((m) => ({ ...m, [open]: a }));
-      })
-      .catch(() => {});
+    let polling = false;
+    const refresh = async () => {
+      if (polling) return;
+      polling = true;
+      try {
+        const results = await fetchQuestions(sessionId);
+        if (!cancelled) {
+          setQuestions(results);
+          setUnavailable(false);
+        }
+      } catch {
+        if (!cancelled) {
+          setQuestions([]);
+          setOpen(null);
+          setUnavailable(true);
+        }
+      } finally {
+        polling = false;
+        if (!cancelled) setLoading(false);
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(refresh, 3000);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
     };
-  }, [open, answers]);
+  }, [sessionId]);
 
   if (loading) return <div className="card">Loading Q&amp;A...</div>;
-  if (questions.length === 0) return <section className="card"><h2>Questions &amp; answers</h2><p className="muted">No questions to display.</p></section>;
+  if (unavailable || questions.length === 0) return (
+    <section className="card">
+      <h2>Questions &amp; answers</h2>
+      <p className="muted">{unavailable ? 'Question history unavailable.' : 'No questions to display.'}</p>
+    </section>
+  );
 
   return (
     <div className="card">
       <h2>Questions &amp; answers</h2>
       <ul className="qa-list">
-        {questions.map((q) => {
-          const a = answers[q.id];
+        {questions.map(({ question: q, answer: a }) => {
           const isOpen = open === q.id;
           return (
             <li key={q.id}>
@@ -43,8 +67,8 @@ export default function QuestionHistory({ questions, loading }: Props) {
               </button>
               {isOpen && (
                 <div className="qa-body">
-                  {!a ? (
-                    <p className="muted">Loading answer...</p>
+                  {!a?.answer_text ? (
+                    <p className="muted">{q.status === 'failed' ? 'Question could not be answered.' : 'Answer pending.'}</p>
                   ) : (
                     <>
                       <p>{a.answer_text}</p>

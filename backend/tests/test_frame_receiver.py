@@ -5,7 +5,7 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from backend.frame_receiver import JpegFrame, PublishedTrack, receive_frames
+from backend.capture.frame_receiver import JpegFrame, PublishedTrack, receive_frames
 
 
 async def events(*items):

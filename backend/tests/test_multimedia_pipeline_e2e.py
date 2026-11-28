@@ -24,10 +24,10 @@ from sqlalchemy import create_engine, event, select, text
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import sessionmaker
 
-from backend.ai_evidence_adapter import UntrustedObservations, build_ai_evidence_input
-from backend.frame_processing_scheduler import FrameProcessingEvent, FrameProcessingScheduler
-from backend.frame_selection import FrameSelector
-from backend.livekit_frame_adapter import LiveKitFrameAdapter
+from backend.ai.ai_evidence_adapter import UntrustedObservations, build_ai_evidence_input
+from backend.enrichment.frame_processing_scheduler import FrameProcessingEvent, FrameProcessingScheduler
+from backend.capture.frame_selection import FrameSelector
+from backend.capture.livekit_frame_adapter import LiveKitFrameAdapter
 from backend.tests.test_frame_enrichment_integration import TrackedSession
 from backend.tests.test_frame_selection import camera_scene
 from backend.tests.test_livekit_frame_adapter import MockRoom
@@ -36,12 +36,14 @@ from backend.tests.test_search_image_integration import get
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
     import migrate
-    from backend import frame_evidence, frame_receiver, frame_worker, object_frame_processor, ocr_frame_processor
-    from frame_access import open_private_jpeg
-    from frame_storage import FrameStorageError
+    from backend.frames import frame_evidence
+    from backend.capture import frame_receiver, frame_worker
+    from backend.enrichment import object_frame_processor, ocr_frame_processor
+    from backend.frames.frame_access import open_private_jpeg
+    from backend.frames.frame_storage import FrameStorageError
     from models import CameraSession, FamilyLink, Frame, FrameObject, FrameText, User
-    from object_detection import YOLODetector
-    from ocr_processing import OCRProcessor
+    from backend.enrichment.object_detection import YOLODetector
+    from backend.enrichment.ocr_processing import OCRProcessor
 
 
 SESSION_ID = "offline-camera"
@@ -90,7 +92,7 @@ class MultimediaPipelineTests(unittest.IsolatedAsyncioTestCase):
         with self.session() as db, db.begin():
             self.assertEqual(db.scalars(text("SELECT version FROM schema_revisions ORDER BY version")).all(), [
                 "001_existing_baseline", "002_family_consent", "003_frame_metadata",
-                "004_frame_text", "005_frame_objects",
+                "004_frame_text", "005_frame_objects", "006_ai_questions",
             ])
             db.add_all([
                 User(id="owner", role="camera_user"),

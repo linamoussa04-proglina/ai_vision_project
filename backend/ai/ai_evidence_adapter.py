@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
-    from frame_evidence import FrameEvidence
+    from backend.frames.frame_evidence import FrameEvidence
 
 
 class EvidenceBudgetExceeded(ValueError):
@@ -95,13 +95,8 @@ def build_ai_evidence_input(
 
 
 def _is_frame_evidence(record: object) -> bool:
-    # The reader is importable both as a backend module and as a package module.
     # Check the class already in memory without loading the reader's dependencies.
-    record_type = type(record)
-    return any(
-        getattr(sys.modules.get(name), "FrameEvidence", None) is record_type
-        for name in ("frame_evidence", "backend.frame_evidence")
-    )
+    return getattr(sys.modules.get("backend.frames.frame_evidence"), "FrameEvidence", None) is type(record)
 
 
 def _adapt_frame(record: "FrameEvidence") -> AIFrameInput:

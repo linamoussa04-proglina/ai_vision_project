@@ -1,5 +1,6 @@
 import os
 import re
+import sys
 import uuid
 from contextlib import asynccontextmanager, contextmanager
 from itertools import islice
@@ -13,7 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.routing import APIRoute
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
@@ -26,12 +27,19 @@ import time
 from urllib.parse import urlparse
 
 # Import our local modules (ensure database.py, models.py, auth.py are in the same folder)
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import config  # Load backend/.env before importing modules that read configuration.
 import models, auth
-from authorized_frame_search import AuthorizedFrameSearchResult, search_authorized_frames
+from backend.frames.authorized_frame_search import AuthorizedFrameSearchResult, search_authorized_frames
+import database
 from database import engine, get_db
-from frame_access import available_frame_path, open_private_jpeg
-from frame_search import MAX_SEARCH_RESULTS
+from backend.ai.ai_routes import create_ai_router
+from backend.frames.frame_access import available_frame_path, open_private_jpeg
+from backend.frames.frame_highlights import group_highlights
+from backend.frames.frame_search import MAX_SEARCH_RESULTS
+from backend.ai.voice_routes import create_voice_router
 
 # Apply versioned migrations with python migrate.py before serving.
 
@@ -336,15 +344,45 @@ class _OpenedFrameResponse(FileResponse):
 # No client frame-upload endpoint: the one production path belongs to Member 2's
 # server-side LiveKit receiver. Do not silently accept manual picker uploads.
 @app.get("/api/sessions/{session_id}/frames")
-def get_frames(session_id: str, user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+def get_frames(
+    session_id: str, user_id: str = Depends(auth.get_current_user),
+    db: Session = Depends(get_db), include_highlights: bool = False,
+):
     viewable_session(session_id, user_id, db)
     now = datetime.now(timezone.utc)
     with available_session_frames(db, session_id, now) as frames:
-        return {"frames": [{
-            "id": f.id, "session_id": f.session_id, "captured_at": utc(f.captured_at),
-            "image_url": f"/api/frames/{f.id}/image",
-            "width": f.width, "height": f.height,
-        } for f in islice(frames, 100)]}
+        recent = list(islice(frames, 100))
+    payload = [{
+        "id": f.id, "session_id": f.session_id, "captured_at": utc(f.captured_at),
+        "image_url": f"/api/frames/{f.id}/image",
+        "width": f.width, "height": f.height,
+    } for f in recent]
+    if include_highlights and recent:
+        ids = [frame.id for frame in recent]
+        metadata = {frame_id: (None, []) for frame_id in ids}
+        for frame_id, ocr in db.execute(
+            select(models.Frame.id, models.Frame.ocr_text).where(models.Frame.id.in_(ids))
+        ):
+            metadata[frame_id] = (ocr, [])
+        objects = models.FrameObject
+        for frame_id, label in db.execute(
+            select(objects.frame_id, objects.label).where(objects.frame_id.in_(ids))
+            .order_by(objects.confidence.desc(), objects.detection_index)
+        ):
+            labels = metadata[frame_id][1]
+            if label not in labels:
+                labels.append(label)
+        highlights = group_highlights(recent, lambda frame: frame_path(frame, now), metadata)
+        for frame in payload:
+            ocr, labels = metadata[frame["id"]]
+            frame.update(
+                highlight_id=highlights[frame["id"]],
+                ocr_snippet=ocr[:240] if ocr else None,
+                object_labels=labels[:8],
+            )
+    if include_highlights:
+        return JSONResponse({"frames": payload}, headers={"Cache-Control": "private, no-store"})
+    return {"frames": payload}
 
 
 _FRAME_SEARCH_TIMESTAMP = re.compile(
@@ -509,3 +547,23 @@ async def logout(user_id: str = Depends(auth.get_current_user), db: Session = De
     for session in sessions:
         await disconnect_viewers(session, db, user_filter=user_id)
     return {"status": "logged_out"}
+
+# AI Assistant routes - Member 3
+
+def create_ai_db_session():
+    """Create a database session when an AI request needs one."""
+    return database.SessionLocal()
+app.include_router(
+    create_ai_router(
+        authorize_session=viewable_session,
+        session_factory=create_ai_db_session,
+        storage_root=FRAME_STORAGE_ROOT,
+    )
+)
+app.include_router(
+    create_voice_router(
+        authorize_session=viewable_session,
+        session_factory=create_ai_db_session,
+        storage_root=FRAME_STORAGE_ROOT,
+    )
+)

@@ -17,8 +17,8 @@ from sqlalchemy.orm import sessionmaker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend import frame_evidence
-    from authorized_frame_search import search_authorized_frames
+    from backend.frames import frame_evidence
+    from backend.frames.authorized_frame_search import search_authorized_frames
     from models import CameraSession, FamilyLink, Frame, FrameObject, User
 
 

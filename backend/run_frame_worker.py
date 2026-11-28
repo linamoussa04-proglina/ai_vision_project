@@ -22,13 +22,13 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session
 
-from .frame_selection import DEFAULT_DUPLICATE_THRESHOLD, DEFAULT_MIN_SHARPNESS, require_opencv
+from backend.capture.frame_selection import DEFAULT_DUPLICATE_THRESHOLD, DEFAULT_MIN_SHARPNESS, require_opencv
 
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from .frame_processing_scheduler import FrameProcessingScheduler
+    from backend.enrichment.frame_processing_scheduler import FrameProcessingScheduler
 
 
 class _SchedulerFactory(Protocol):
@@ -217,7 +217,7 @@ def _local_model_asset(path: Path | None, message: str, *, directory: bool = Fal
 def _build_processing_scheduler(
     *, settings: WorkerSettings, session_factory: Callable[[], Session], stop_requested: Callable[[], bool],
 ) -> "FrameProcessingScheduler":
-    from .frame_processing_scheduler import FrameProcessingScheduler
+    from backend.enrichment.frame_processing_scheduler import FrameProcessingScheduler
 
     ocr_model_dir = None
     yolo_checkpoint = None
@@ -243,8 +243,8 @@ def _build_processing_scheduler(
     ocr_processor = None
     yolo_processor = None
     if ocr_model_dir is not None:
-        from .ocr_frame_processor import process_stored_frame
-        from .ocr_processing import OCRProcessor
+        from backend.enrichment.ocr_frame_processor import process_stored_frame
+        from backend.enrichment.ocr_processing import OCRProcessor
 
         try:
             from easyocr import Reader
@@ -262,8 +262,8 @@ def _build_processing_scheduler(
             )
 
     if yolo_checkpoint is not None:
-        from .object_detection import YOLODetector, YOLOModelLoadError
-        from .object_frame_processor import process_stored_object_frame
+        from backend.enrichment.object_detection import YOLODetector, YOLOModelLoadError
+        from backend.enrichment.object_frame_processor import process_stored_object_frame
 
         detector = YOLODetector(model_path=yolo_checkpoint)
         try:
@@ -295,11 +295,11 @@ async def run_frame_service(
 
     The factory must wire stop_requested into the scheduler's admission check.
     """
-    from .frame_cleanup_scheduler import schedule_frame_cleanup
-    from .frame_supervisor import supervise_sessions
-    from .frame_worker import run_camera_session
-    from .livekit_frame_adapter import LiveKitFrameAdapter
-    from .worker_tokens import MAX_RECEIVER_TOKEN_TTL, create_receiver_token
+    from backend.frames.frame_cleanup_scheduler import schedule_frame_cleanup
+    from backend.capture.frame_supervisor import supervise_sessions
+    from backend.capture.frame_worker import run_camera_session
+    from backend.capture.livekit_frame_adapter import LiveKitFrameAdapter
+    from backend.capture.worker_tokens import MAX_RECEIVER_TOKEN_TTL, create_receiver_token
 
     if not timedelta(seconds=1) <= settings.token_ttl <= MAX_RECEIVER_TOKEN_TTL:
         raise ConfigurationError("LIVEKIT_RECEIVER_TOKEN_TTL_SECONDS must be between 1 and 300")

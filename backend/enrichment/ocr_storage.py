@@ -11,9 +11,9 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from frame_access import is_expired
+from backend.frames.frame_access import is_expired
 from models import Frame, FrameText
-from ocr_processing import OCRResult
+from backend.enrichment.ocr_processing import OCRResult
 
 
 _LANGUAGE_TAG = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z]{4})?(?:-(?:[A-Za-z]{2}|[0-9]{3}))?")

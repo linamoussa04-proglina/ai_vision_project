@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from backend.frame_selection import FrameSelector
+from backend.capture.frame_selection import FrameSelector
 
 try:
     import cv2

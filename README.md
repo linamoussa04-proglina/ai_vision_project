@@ -4,6 +4,7 @@ Flutter camera app, React family dashboard, and FastAPI API. Family viewing alwa
 requires a request and explicit camera-user approval. LiveKit credentials stay on
 the server. See [the API contracts](shared/api-contracts.md) and
 [the implementation and verification guide](shared/app-improvements.md).
+See [AI Assistant setup and verification](backend/AI_ASSISTANT.md) for voice and text questions.
 
 ## Run locally (PowerShell)
 
@@ -53,7 +54,8 @@ The migration command records applied revisions and can be rerun. It applies
 `001_existing_baseline` for users, sessions, and frames, `002_family_consent`
 for links and viewer grants, `003_frame_metadata` for dimensions, expiry, and
 the session/capture index, `004_frame_text` for OCR detections, and
-`005_frame_objects` for object detections.
+`005_frame_objects` for object detections, and `006_ai_questions` for saved
+questions and answers.
 `python seed_demo.py` remains optional for new demo accounts and refuses to
 replace existing accounts.
 
@@ -63,6 +65,13 @@ Start the worker in a separate terminal from the repository root. It subscribes
 to camera tracks in eligible active sessions, selects informative frames, saves
 private JPEGs and frame metadata, and runs retention cleanup. The API provides
 authenticated frame search and protected JPEG retrieval.
+
+Before encoding a saved JPEG, the worker runs the bundled
+[OpenCV Zoo YuNet detector](https://github.com/opencv/opencv_zoo/tree/47534e27c9851bb1128ccc0102f1145e27f23f98/models/face_detection_yunet)
+locally and blurs detected faces. A redaction error skips that frame. OCR,
+YOLO, dashboard images, and AI evidence all read the resulting JPEG. This
+applies to new saved frames. Previously saved JPEGs and the direct LiveKit
+stream can still show faces. The detector can miss faces.
 
 ```powershell
 .\.venv\Scripts\python.exe -m backend.run_frame_worker

@@ -9,7 +9,6 @@ import { fetchFrames, fetchSessionStatus } from '../api/sessions';
 import type {
   Frame,
   LinkedUser,
-  Question,
   Session,
   ViewerToken,
 } from '../types/api';
@@ -25,7 +24,6 @@ export default function FamilyDashboard() {
   const [session, setSession] = useState<Session | null>(null);
   const [viewerToken, setViewerToken] = useState<ViewerToken | null>(null);
   const [frames, setFrames] = useState<Frame[]>([]);
-  const [questions, setQuestions] = useState<Question[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -52,7 +50,7 @@ export default function FamilyDashboard() {
     let cancelled = false;
     let polling = false;
     let roomSession: string | null = null;
-    setSession(null); setViewerToken(null); setFrames([]); setQuestions([]); setError(null);
+    setSession(null); setViewerToken(null); setFrames([]); setError(null);
     const refresh = async () => {
       if (polling) return;
       polling = true;
@@ -64,6 +62,7 @@ export default function FamilyDashboard() {
         }
         const status = await fetchSessionStatus(active.id);
         if (cancelled) return;
+        if (roomSession !== active.id) setFrames([]);
         setSession(status);
         if (status.status !== 'active') { roomSession = null; setViewerToken(null); return; }
         if (roomSession !== active.id) {
@@ -118,7 +117,16 @@ export default function FamilyDashboard() {
         <section className="main-col">
           <section className="stream-panel" aria-labelledby="stream-heading"><div className="stream-heading"><div><p className="eyebrow">Camera view</p><h2 id="stream-heading">{selectedUser?.display_name ?? 'Live stream'}</h2></div><span className="muted">Authorized viewing only</span></div><LiveKitVideo token={viewerToken} mockMode={USE_MOCK} emptyMessage={loading ? 'Loading authorized users...' : error ? 'Session unavailable. See the message above.' : !selectedUser ? 'Choose an authorized camera user to get started.' : session?.status === 'active' ? 'Preparing your viewing connection...' : 'No live video available. Waiting for an active camera session.'} /></section>
           <SessionStatus session={session} loading={loading} />
-          <div className="activity-grid"><FrameTimeline frames={frames} /><QuestionHistory questions={questions} /></div>
+          <div className="activity-grid">
+            <QuestionHistory
+              key={`${selectedId}:${session?.id}`}
+              sessionId={session?.status === 'active' && session.user_id === selectedId ? session.id : null}
+            />
+            <FrameTimeline
+              key={`frames:${selectedId}:${session?.id}`}
+              frames={session?.user_id === selectedId ? frames : []}
+            />
+          </div>
         </section>
       </div>
     </main>

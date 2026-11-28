@@ -14,17 +14,17 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session, sessionmaker
 
-from backend.frame_processing_scheduler import (
+from backend.enrichment.frame_processing_scheduler import (
     FrameProcessingEvent, FrameProcessingScheduler, TransientProcessingError,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend.object_frame_processor import ObjectFrameImageError, process_stored_object_frame
-    from backend.ocr_frame_processor import process_stored_frame
+    from backend.enrichment.object_frame_processor import ObjectFrameImageError, process_stored_object_frame
+    from backend.enrichment.ocr_frame_processor import process_stored_frame
     from models import Frame, FrameObject, FrameText
-    from object_detection import ObjectDetection, YOLOModelLoadError
-    from ocr_processing import OCRProcessingError, OCRResult
+    from backend.enrichment.object_detection import ObjectDetection, YOLOModelLoadError
+    from backend.enrichment.ocr_processing import OCRProcessingError, OCRResult
 
 
 WAIT_TIMEOUT = 10
@@ -325,7 +325,7 @@ class FrameProcessingSchedulerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_both_processors_are_disabled_by_default(self):
         ocr, yolo = Mock(), Mock()
-        with patch("backend.frame_processing_scheduler.ThreadPoolExecutor") as executor:
+        with patch("backend.enrichment.frame_processing_scheduler.ThreadPoolExecutor") as executor:
             scheduler = self.scheduler(ocr_processor=ocr, yolo_processor=yolo)
             self.assertFalse(scheduler.offer("frame"))
             await scheduler.shutdown()
@@ -354,7 +354,7 @@ class FrameProcessingSchedulerTests(unittest.IsolatedAsyncioTestCase):
 
         processor = Mock()
         scheduler = self.scheduler(processor, on_event=report, stop_requested=service_stop.is_set)
-        with self.assertLogs("backend.frame_processing_scheduler", level="WARNING") as logged:
+        with self.assertLogs("backend.enrichment.frame_processing_scheduler", level="WARNING") as logged:
             self.assertFalse(scheduler.offer("late"))
             service_stop.clear()
             self.assertTrue(scheduler.offer("frame"))

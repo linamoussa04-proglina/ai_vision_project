@@ -71,23 +71,16 @@ and submits. At 15 seconds it automatically stops/submits. Processing prevents
 repeat submissions. Stopping/disposal stops recording/playback and discards
 unfinished temporary audio. Completed uploads remove their temporary audio.
 
-## Missing voice backend (confirmed by project owner)
+## Voice and text questions
 
 The recording UI calls the existing client contract:
 
-- POST `/api/sessions/{session_id}/questions/audio`, multipart `audio` M4A and
-  `language=auto`; expected response contains `id` or `question_id`.
-- GET `/api/questions/{id}` returns `question` (with status) and, when complete,
-  `answer` compatible with mobile_app/lib/models/answer.dart.
-- Terminal states are completed, insufficient_evidence, and failed. The screen
-  announces the answer and automatically plays an audio URL if provided.
-
-These endpoints, STT, automatic language detection, retrieval and answer generation
-DO NOT exist in backend/main.py. The owner confirmed there is no other service.
-The UI reports this dependency clearly when the server returns 404; no success,
-transcript, evidence, or answer is mocked. `language=auto` is the intended detection
-contract for the future service, not a claim that this server implements detection.
-There is no language selection, text entry, or microphone page in the main flow.
+- The live camera screen uploads M4A with `language=auto`, polls the question
+  status, and displays or announces the answer. The text client uses
+  `POST /api/ask-text`.
+- The server provides answer text and a resolved language for device speech.
+  The current Flutter audio player plays URLs. Device TTS still needs wiring
+  on the phone. See [AI question endpoints](api-contracts.md#ai-question-endpoints).
 The older AskQuestionScreen is retained for source compatibility but is not linked
 from the camera experience. Implementing the AI pipeline requires a separately
 configured real provider and evidence receiver; no provider keys were introduced.
@@ -126,7 +119,7 @@ backgrounding, or AI responses. Device acceptance: sign up each role, reject
 invalid/duplicate signup, restart a signed-in app, refresh the dashboard, expire a
 token, sign out and reopen, deny/grant camera and microphone permission, exercise
 large-text/TalkBack controls, start/cancel/stop/restart, pause/resume, request and
-approve family access, revoke while watching, and verify missing voice service
+approve family access, revoke while watching, and verify question answers and
 errors are announced. See README.md for exact run commands.
 
 ## Mobile design refinement (November 7, 2026)

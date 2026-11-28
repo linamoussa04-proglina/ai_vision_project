@@ -14,13 +14,13 @@ from sqlalchemy.orm import sessionmaker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend.frame_cleanup import CleanupResult, cleanup_expired_frames
-    from backend.frame_cleanup_scheduler import schedule_frame_cleanup
+    from backend.frames.frame_cleanup import CleanupResult, cleanup_expired_frames
+    from backend.frames.frame_cleanup_scheduler import schedule_frame_cleanup
     from models import Frame
 
 
 _EMPTY_BATCH = CleanupResult(deleted_frames=0, missing_files=0, failures=(), next_cursor=None)
-_BATCH_TARGET = "backend.frame_cleanup_scheduler.cleanup_expired_frames"
+_BATCH_TARGET = "backend.frames.frame_cleanup_scheduler.cleanup_expired_frames"
 
 
 class FrameCleanupSchedulerTests(unittest.IsolatedAsyncioTestCase):
@@ -178,7 +178,7 @@ class FrameCleanupSchedulerTests(unittest.IsolatedAsyncioTestCase):
             return _EMPTY_BATCH
 
         self.enterContext(patch(_BATCH_TARGET, side_effect=cleanup))
-        with self.assertLogs("backend.frame_cleanup_scheduler", level="WARNING") as logged:
+        with self.assertLogs("backend.frames.frame_cleanup_scheduler", level="WARNING") as logged:
             scheduler = self.start_scheduler()
             first = await asyncio.wait_for(calls.get(), 5)
             retry = await asyncio.wait_for(calls.get(), 5)
@@ -191,7 +191,7 @@ class FrameCleanupSchedulerTests(unittest.IsolatedAsyncioTestCase):
         kept = self.add_frame("bad", key="../private.jpg")
         deleted = self.add_frame("good")
         cycles = self.observe_cycles()
-        with self.assertLogs("backend.frame_cleanup_scheduler", level="WARNING") as logged:
+        with self.assertLogs("backend.frames.frame_cleanup_scheduler", level="WARNING") as logged:
             scheduler = self.start_scheduler()
             await asyncio.wait_for(cycles.get(), 5)
             await self.finish_scheduler(scheduler)

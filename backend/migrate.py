@@ -1,7 +1,13 @@
 """Explicit versioned schema setup; run before starting the API. No startup DDL."""
+import sys
 from functools import partial
+from pathlib import Path
 
 from sqlalchemy import DateTime, inspect, text
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from backend.ai.ai_question_store import AIQuestion
 from database import engine
 import models
 
@@ -34,6 +40,7 @@ REVISIONS = [
     ("003_frame_metadata", add_frame_metadata),
     ("004_frame_text", partial(create_tables, tables=(models.FrameText.__table__,))),
     ("005_frame_objects", partial(create_tables, tables=(models.FrameObject.__table__,))),
+    ("006_ai_questions", partial(create_tables, tables=(AIQuestion.__table__,))),
 ]
 
 def upgrade(target_engine=engine):

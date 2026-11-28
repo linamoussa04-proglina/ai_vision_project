@@ -1,9 +1,8 @@
 import 'package:flutter/material.dart';
 import '../api/api_client.dart';
-import '../config/app_config.dart';
 import '../models/answer.dart';
 import '../models/question.dart';
-import '../services/audio_player_service.dart';
+import '../services/answer_playback_service.dart';
 import '../services/audio_recorder_service.dart';
 
 class AskQuestionScreen extends StatefulWidget {
@@ -17,10 +16,9 @@ class AskQuestionScreen extends StatefulWidget {
 class _AskQuestionScreenState extends State<AskQuestionScreen> {
   final _api = ApiClient.instance;
   final _recorder = AudioRecorderService();
-  final _player = AudioPlayerService();
+  final _player = AnswerPlaybackService();
   final _textCtrl = TextEditingController();
 
-  String _language = 'en';
   bool _busy = false;
   bool _recording = false;
   Answer? _answer;
@@ -37,6 +35,8 @@ class _AskQuestionScreenState extends State<AskQuestionScreen> {
       await _sendAudio(path);
     } else {
       try {
+        await _player.stop();
+        if (!mounted) return;
         await _recorder.start();
         setState(() {
           _recording = true;
@@ -56,25 +56,19 @@ class _AskQuestionScreenState extends State<AskQuestionScreen> {
     });
     try {
       final created =
-          await _api.uploadAudioQuestion(sessionId: widget.sessionId, language: _language, audioPath: path);
+          await _api.uploadAudioQuestion(sessionId: widget.sessionId, language: 'auto', audioPath: path);
       final q = Question.fromJson(created);
       // Poll
       for (var i = 0; i < 20; i++) {
         await Future.delayed(const Duration(milliseconds: 500));
         final res = await _api.getQuestion(q.id);
-        final ans = Answer.fromJson({
-          ...res['answer'] as Map<String, dynamic>,
-          'question': res['question'],
-        });
         final qStatus = (res['question'] as Map<String, dynamic>)['status'] as String;
-        if (qStatus == 'completed' ||
-            qStatus == 'insufficient_evidence' ||
-            qStatus == 'failed') {
+        if (qStatus == 'failed') {
+          throw StateError('The question could not be processed. Please try again.');
+        }
+        if (qStatus == 'completed' || qStatus == 'insufficient_evidence') {
           if (!mounted) return;
-          setState(() {
-            _answer = ans;
-            _busy = false;
-          });
+          await _showAnswer(res);
           return;
         }
       }
@@ -89,6 +83,7 @@ class _AskQuestionScreenState extends State<AskQuestionScreen> {
   }
 
   Future<void> _sendText() async {
+    if (_busy || _recording) return;
     final text = _textCtrl.text.trim();
     if (text.isEmpty) return;
     setState(() {
@@ -97,26 +92,42 @@ class _AskQuestionScreenState extends State<AskQuestionScreen> {
       _answer = null;
     });
     try {
+      await _player.stop();
       final res = await _api.askText(
         sessionId: widget.sessionId,
         text: text,
-        language: _language,
+        language: 'auto',
       );
-      final ans = Answer.fromJson({
-        ...res['answer'] as Map<String, dynamic>,
-        'question': res['question'],
-      });
       if (!mounted) return;
-      setState(() {
-        _answer = ans;
-        _busy = false;
-      });
+      await _showAnswer(res);
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _error = e.toString();
         _busy = false;
       });
+    }
+  }
+
+  Future<void> _showAnswer(Map<String, dynamic> result) async {
+    final answer = Answer.fromJson({
+      ...result['answer'] as Map<String, dynamic>,
+      'question': result['question'],
+    });
+    setState(() {
+      _answer = answer;
+      _busy = false;
+    });
+    await _playAnswer(answer);
+  }
+
+  Future<void> _playAnswer(Answer answer) async {
+    try {
+      await _player.play(answer);
+    } catch (_) {
+      if (mounted && identical(_answer, answer)) {
+        setState(() => _error = 'Spoken playback unavailable.');
+      }
     }
   }
 
@@ -138,16 +149,6 @@ class _AskQuestionScreenState extends State<AskQuestionScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // Language picker
-            SegmentedButton<String>(
-              segments: AppConfig.languages
-                  .map((l) => ButtonSegment(value: l['code']!, label: Text(l['label']!)))
-                  .toList(),
-              selected: {_language},
-              onSelectionChanged: (s) => setState(() => _language = s.first),
-            ),
-            const SizedBox(height: 16),
-
             // Voice
             Card(
               child: Padding(
@@ -197,7 +198,7 @@ class _AskQuestionScreenState extends State<AskQuestionScreen> {
                     ),
                     const SizedBox(height: 8),
                     FilledButton.tonal(
-                      onPressed: _busy ? null : _sendText,
+                      onPressed: _busy || _recording ? null : _sendText,
                       child: const Text('Ask as text'),
                     ),
                   ],
@@ -223,10 +224,7 @@ class _AskQuestionScreenState extends State<AskQuestionScreen> {
               const SizedBox(height: 16),
               _AnswerCard(
                 answer: _answer!,
-                onPlay: () {
-                  final url = _answer!.audioUrl;
-                  if (url != null) _player.playUrl(url);
-                },
+                onPlay: _busy || _recording ? null : () => _playAnswer(_answer!),
               ),
             ],
           ],
@@ -238,7 +236,7 @@ class _AskQuestionScreenState extends State<AskQuestionScreen> {
 
 class _AnswerCard extends StatelessWidget {
   final Answer answer;
-  final VoidCallback onPlay;
+  final VoidCallback? onPlay;
   const _AnswerCard({required this.answer, required this.onPlay});
 
   @override
@@ -272,7 +270,7 @@ class _AnswerCard extends StatelessWidget {
                 ),
               ),
             const SizedBox(height: 8),
-            if (answer.audioUrl != null)
+            if (AnswerPlaybackService.canPlay(answer))
               TextButton.icon(
                 onPressed: onPlay,
                 icon: const Icon(Icons.play_arrow),

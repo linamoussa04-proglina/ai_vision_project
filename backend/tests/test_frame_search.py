@@ -13,7 +13,7 @@ from sqlalchemy.orm import sessionmaker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend.frame_search import MAX_SEARCH_RESULTS, FrameSearchResult, search_frames
+    from backend.frames.frame_search import MAX_SEARCH_RESULTS, FrameSearchResult, search_frames
     from models import CameraSession, Frame, FrameObject, FrameText
 
 

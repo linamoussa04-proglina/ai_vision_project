@@ -16,14 +16,14 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session, sessionmaker
 
-from backend.ai_evidence_adapter import (
+from backend.ai.ai_evidence_adapter import (
     AIEvidenceInput, EvidenceBudgetExceeded, UntrustedObservations, build_ai_evidence_input,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
-    from backend import frame_evidence
-    from authorized_frame_search import search_authorized_frames
+    from backend.frames import frame_evidence
+    from backend.frames.authorized_frame_search import search_authorized_frames
     from models import CameraSession, FamilyLink, Frame, FrameObject, User
 
 

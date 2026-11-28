@@ -7,7 +7,7 @@ import '../config/app_config.dart';
 import '../models/camera_session.dart';
 import 'login_screen.dart';
 import '../services/audio_recorder_service.dart';
-import '../services/audio_player_service.dart';
+import '../services/answer_playback_service.dart';
 import '../models/answer.dart';
 import 'dart:io';
 import 'family_sharing_screen.dart';
@@ -34,7 +34,7 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
   String? _error;
   String _frames = 'Waiting for saved frames';
   final _recorder = AudioRecorderService();
-  final _player = AudioPlayerService();
+  final _player = AnswerPlaybackService();
   bool _recording = false;
   bool _voiceBusy = false;
   String _voiceStatus = '';
@@ -90,7 +90,8 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
       final created = await _api.uploadAudioQuestion(
           sessionId: session.id, language: 'auto', audioPath: path);
       final id = created['id'] ?? created['question_id'];
-      for (var i = 0; i < 40; i++) {
+      final wait = Stopwatch()..start();
+      while (wait.elapsed < const Duration(seconds: 45)) {
         if (!mounted || _closing || _session?.id != session.id) return;
         final result = await _api.getQuestion(id as String);
         if (!mounted || _closing || _session?.id != session.id) return;
@@ -109,7 +110,7 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
             _answer = answer;
             _voiceStatus = 'Response ready. ${answer.answerText}';
           });
-          if (answer.audioUrl != null) await _player.playUrl(answer.audioUrl!);
+          await _playAnswer(answer);
           return;
         }
         await Future<void>.delayed(const Duration(milliseconds: 500));
@@ -128,6 +129,18 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
         } catch (_) {}
       }
       if (mounted) setState(() => _voiceBusy = false);
+    }
+  }
+
+  Future<void> _playAnswer(Answer answer) async {
+    try {
+      await _player.play(answer);
+    } catch (_) {
+      if (mounted && !_closing && identical(_answer, answer)) {
+        setState(() {
+          _voiceStatus = '${answer.answerText}\nSpoken playback unavailable.';
+        });
+      }
     }
   }
 
@@ -245,11 +258,12 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
                     .difference(DateTime.parse(last as String).toUtc())
                     .inSeconds <
                 10;
-        _frames = status['receiver_state'] == 'unavailable'
-            ? 'Frame receiver unavailable'
-            : fresh
-                ? "Frames arriving: ${status['saved_frame_count']} saved"
-                : 'No recent saved frames';
+        final count = status['saved_frame_count'] as int? ?? 0;
+        _frames = fresh
+            ? 'Recent capture: $count frames saved'
+            : count > 0
+                ? '$count frames saved. No recent capture.'
+                : 'Waiting for saved frames';
       });
     } catch (e) {
       if (mounted && !_closing) {
@@ -268,6 +282,9 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
   }
 
   Future<bool> _stop() {
+    if (_closing && _stopping == null && _session != null) {
+      _error = null;
+    }
     _closing = true;
     scheduleMicrotask(() {
       if (mounted) setState(() {});
@@ -299,13 +316,19 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
         await _player.stop();
       },
       () async {
-        await room?.localParticipant?.setCameraEnabled(false);
+        if (room?.connectionState == lk.ConnectionState.connected) {
+          await room?.localParticipant?.setCameraEnabled(false);
+        }
       },
       () async {
-        await room?.localParticipant?.setMicrophoneEnabled(false);
+        if (room?.connectionState == lk.ConnectionState.connected) {
+          await room?.localParticipant?.setMicrophoneEnabled(false);
+        }
       },
       () async {
-        await room?.disconnect();
+        if (room?.connectionState != lk.ConnectionState.disconnected) {
+          await room?.disconnect();
+        }
       },
       () async {
         await room?.dispose();
@@ -323,9 +346,13 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
         await _api.stopSession(session.id);
         _session = null;
       } catch (e) {
-        failures.add(e is ApiException && e.statusCode == 401
-            ? 'Session expired. Sign in again using Settings and account, then Sign out.'
-            : 'Backend stop failed. Retry Stop to close the session.');
+        if (e is ApiException && e.statusCode == 401) {
+          failures.add('Session expired. Sign in again using Settings and account, then Sign out.');
+        } else if (e is ApiException && e.statusCode == 503) {
+          failures.add('The server could not finish disconnecting LiveKit. Retry Stop.');
+        } else {
+          failures.add('Could not confirm the session stop. Check your connection and retry Stop.');
+        }
       }
     }
     _live = false;
@@ -486,9 +513,11 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
               liveRegion: true,
               child: Text(_voiceStatus,
                   style: Theme.of(context).textTheme.titleLarge)),
-          if (_answer?.audioUrl != null)
+          if (_answer != null && AnswerPlaybackService.canPlay(_answer!))
             TextButton.icon(
-                onPressed: () => _player.playUrl(_answer!.audioUrl!),
+                onPressed: _recording || _voiceBusy || _closing
+                    ? null
+                    : () => _playAnswer(_answer!),
                 icon: const Icon(Icons.volume_up_outlined),
                 label: const Text('Replay answer')),
           if (_video != null) ...[

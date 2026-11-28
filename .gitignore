@@ -2,6 +2,9 @@
 __pycache__/
 *.pyc
 .env
+.env.*
+!.env.example
+!.env.exemple
 *.db
 venv/
 .venv/
@@ -29,6 +32,13 @@ web_dashboard/.env.*.local
 # Private runtime media
 /backend/stored_frames/
 /backend/stored_audio/
+*.m4a
+*.aac
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.opus
 
 # Local databases and SQLite sidecar files
 *.sqlite
@@ -36,6 +46,8 @@ web_dashboard/.env.*.local
 *.db-journal
 *.db-wal
 *.db-shm
+*.sqlite-*
+*.sqlite3-*
 
 # Python tooling
 .pytest_cache/
