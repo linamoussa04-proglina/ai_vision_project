@@ -22,32 +22,31 @@ Copy `backend/.env.exemple` to `backend/.env` for a new setup and fill in your
 local values. The API and worker load this file automatically. Process
 environment variables take precedence. Keep the filled-in file private.
 
-- **Database.** Set `DATABASE_URL` to the same database for migrations, the API,
-  and the worker. For PostgreSQL, use
+- **Database.** Set `DATABASE_URL` to the database used for migrations and the API,
+  including its camera worker. For PostgreSQL, use
   `postgresql+psycopg2://USER:PASSWORD@HOST:5432/DB_NAME` with your own values.
   For a local SQLite demo, use a file-backed URL such as
-  `sqlite:///<absolute-file-path>` with forward slashes. An absolute path keeps
-  both processes on the same database when they start in different directories.
+  `sqlite:///<absolute-file-path>` with forward slashes.
 - **API.** Set a stable `JWT_SECRET_KEY` of at least 32 characters and configure
   `DASHBOARD_ORIGINS` for the dashboard. Its local default is
   `http://localhost:5173`.
+- **AI questions.** Set the server-side `GEMINI_API_KEY` for speech
+  transcription and visual answers. See the [AI setup guide](backend/AI_ASSISTANT.md).
 - **LiveKit.** Set `LIVEKIT_URL` to your project's `wss://` or `ws://` endpoint,
   and provide the matching server-side `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET`.
   The worker uses them to sign receiver tokens. Family viewing needs LiveKit
   Cloud for token revocation.
-- **Private JPEG storage.** Set `FRAME_STORAGE_ROOT` to the same existing,
-  absolute private directory for the API and worker. Keep it outside the
-  dashboard, mobile app, and any public or static directory. It is required by
-  the worker. The API alone falls back to `stored_frames` relative to its
-  working directory.
+- **Private JPEG storage.** Set `FRAME_STORAGE_ROOT` to an existing absolute
+  private directory writable by the API process. Keep it outside the
+  dashboard, mobile app, and any public or static directory.
 
-From the repository root, change to `backend/`, apply the migrations, and
-start the API.
+Fill in the required [camera worker settings](#camera-worker), then apply the
+migrations and start the API from `backend/`.
 
 ```powershell
 cd backend
 ..\.venv\Scripts\python.exe migrate.py
-..\.venv\Scripts\python.exe -m uvicorn main:app --host 0.0.0.0 --port 8000
+..\.venv\Scripts\python.exe -m uvicorn main:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
 The migration command records applied revisions and can be rerun. It applies
@@ -61,10 +60,23 @@ replace existing accounts.
 
 ### Camera worker
 
-Start the worker in a separate terminal from the repository root. It subscribes
-to camera tracks in eligible active sessions, selects informative frames, saves
-private JPEGs and frame metadata, and runs retention cleanup. The API provides
-authenticated frame search and protected JPEG retrieval.
+FastAPI starts the worker during startup and waits for it to drain during
+shutdown. The worker subscribes to camera tracks in eligible active sessions,
+selects informative frames, saves private JPEGs and frame metadata, and runs
+retention cleanup. The API provides authenticated frame search and protected
+JPEG retrieval.
+
+Run **one Uvicorn worker and one API replica** for the capture deployment.
+Each API process starts its own camera worker. The project has no shared
+coordination to prevent duplicate capture across processes or replicas.
+Invalid worker settings or dependencies fail API startup. If the worker
+unexpectedly exits during operation, the API logs an error and
+`GET /health` returns HTTP 503. Restart the API to resume capture.
+HTTP 200 from `/health` confirms worker task liveness. The dashboard's
+**Session details** shows whether video is reaching the receiver and whether
+usable JPEGs have been saved. An open session may still be waiting for camera
+frames, and incoming frames can be rejected before storage. Per-session
+telemetry resets on API restart. See the [status API contract](shared/api-contracts.md#implemented-http-contracts).
 
 Before encoding a saved JPEG, the worker runs the bundled
 [OpenCV Zoo YuNet detector](https://github.com/opencv/opencv_zoo/tree/47534e27c9851bb1128ccc0102f1145e27f23f98/models/face_detection_yunet)
@@ -85,9 +97,9 @@ Questions about an active session without an explicit time range use the newest
 saved frame captured within seven seconds before the request. Voice questions
 use upload arrival time so transcription delays do not change the selected view.
 
-```powershell
-.\.venv\Scripts\python.exe -m backend.run_frame_worker
-```
+For standalone maintenance, first stop the API-managed worker by shutting down
+the API. Run `.\.venv\Scripts\python.exe -m backend.run_frame_worker` from the
+repository root. Stop the standalone worker before restarting the API.
 
 | Setting | Required value or default |
 | --- | --- |
@@ -122,7 +134,7 @@ assets with automatic downloads and package installation disabled.
 When enabled, OCR preprocessing checks a small luminance preview and applies
 mild gamma correction in memory only to clearly underexposed frames. Each
 processing attempt makes one OCR call. The thresholds and gamma value are in
-`backend/enrichment/ocr_preprocessing.py`. Restart the frame worker after
+`backend/enrichment/ocr_preprocessing.py`. Restart the API after
 changing the setting or tuning values.
 
 Before enabling it by default, collect saved, face-redacted camera JPEGs with
@@ -169,12 +181,16 @@ The Settings and account menu also contains Sign out. Session tokens survive
 mobile restart (secure storage) and dashboard refresh (sessionStorage). Tokens
 retain the existing one-hour lifetime; this backend has no refresh tokens.
 
-The voice UI records in place and uses the existing question API contract, but
-speech recognition, language detection, question endpoints, and AI answers are
-absent from this checkout. Their absence is reported as an error. See the
-implementation guide. The backend's secure AI evidence reader and adapter are
-available for authorized frames. A live Gemini question route still needs
-integration.
+The live camera screen uploads recorded M4A questions to FastAPI and polls for
+the answer. Gemini transcribes the recording and answers using authorized saved
+frames. The app displays the answer and can read it aloud using a device voice.
+FastAPI also serves text-question endpoints, and the family dashboard shows
+saved questions and answers for approved sessions.
+
+AI questions and answers support English and French. The default `auto`
+option selects French when detected in the question text or transcript and
+defaults to English otherwise. Arabic AI questions and answers are unsupported.
+See the [AI question API](shared/api-contracts.md#ai-question-endpoints).
 
 ## Offline backend verification
 
@@ -182,6 +198,7 @@ From the repository root, use the backend environment created above. The suite
 uses isolated SQLite fixtures and fake external services.
 
 ```powershell
+.\.venv\Scripts\python.exe -m pip install pytest httpx
 .\.venv\Scripts\python.exe -B -m unittest discover -s backend/tests -v
 ```
 

@@ -23,13 +23,15 @@ both ownership of the question and current access to the session.
 | --- | --- | --- |
 | `POST /api/sessions/{session_id}/questions/audio` | Multipart `audio` with AAC in an M4A container, optional `language` | `202` and the question object with `status: "pending"` |
 | `GET /api/questions/{question_id}` | Bearer token | `200` with `{"question": {...}, "answer": {...}}` |
-| `GET /api/sessions/{session_id}/questions` | Bearer token and current session access | `200` with `{"questions": [{"question": {...}, "answer": {...}}]}` |
-| `POST /api/ask-text` | JSON `session_id`, `question_text`, optional `language` | `200` with saved `question` and `answer` objects. Flutter uses this route |
-| `POST /api/sessions/{session_id}/questions/text` | JSON `question`, optional `language` | `200` with `{"question": "...", "answer": "..."}` |
+| `GET /api/sessions/{session_id}/questions` | Bearer token and current session access | `200` with `{"questions": [{"question": {...}, "answer": {...}}]}`. The family dashboard uses this route |
+| `POST /api/ask-text` | JSON `session_id`, `question_text`, optional `language` | `200` with saved `question` and `answer` objects. The Flutter text client uses this route |
+| `POST /api/sessions/{session_id}/questions/text` | JSON `question`, optional `language` | `200` with `{"question": "...", "answer": "..."}`. This route does not save the result |
 
-The language values are `en`, `fr`, and `auto` (default). Audio uploads
-accept up to 5,000,000 bytes and accept Flutter's generic multipart file MIME
-after checking the M4A container. Text questions allow up to 500 characters.
+AI questions and answers support English (`en`) and French (`fr`). The default
+`auto` option selects French when detected in the typed question or transcript
+and defaults to English otherwise. Arabic AI questions and answers are unsupported.
+Audio uploads allow up to 5,000,000 bytes. Flutter's generic multipart file MIME
+type is accepted after the M4A container check. Text questions allow up to 500 characters.
 
 - The question object contains `id`, `session_id`, `question_text`,
   `language`, `status`, `asked_at` (UTC ISO 8601), and `error_message`.
@@ -50,34 +52,39 @@ after checking the M4A container. Text questions allow up to 500 characters.
 
 # Current family login/viewing implementation
 
-See [family-view-demo.md](family-view-demo.md) for the latest implementation and checks.
-The raw receiver/storage contract below remains unchanged in ownership and scope.
-The original streaming-only check record at the end is historical.
+See [family-view-demo.md](family-view-demo.md) for setup and the consent demo.
 
 # Streaming and raw-frame integration
 
-## Ownership and inspected sources
+## Current capture and AI pipeline
 
-Member 1 owns mobile_app and web_dashboard. Member 2 owns the image pipeline,
-private image storage, PostgreSQL schema/migrations and frame metadata.
-Member 3 owns FastAPI, server credentials, access control and receiver deployment.
-Sources: AI_Vision_Assistant_Complete_Project_Guide.docx (sections 4, 15.1-15.5),
-AI_Vision_Assistant_Team_Architecture_Guide.pdf, and
-Database_and_RAG_Architecture_Team_Document (1).docx. Their broader AI instructions
-are project context, not authorization to implement AI in this task.
-No AGENTS.md or existing shared contract was present in this checkout.
+FastAPI's lifespan starts the camera frame service and waits for it to drain
+on shutdown. The supervisor polls for eligible active sessions on startup and
+throughout operation, with at most one receiver per session in the process.
+The receiver joins the stored room with a server-side subscribe token and
+accepts only the camera owner's camera track. It samples at most once per
+second, applies quality and duplicate checks, and blurs detected faces before
+saving. Direct LiveKit viewing and previously saved JPEGs may still show faces.
 
-The complete guide chooses 10 FPS video, one sampled JPEG per second and proposes
-24-hour image retention. Those are the handoff defaults, subject to team approval.
-No receiver/image_pipeline exists in this checkout. No receiver, storage pipeline,
-raw-frame migration, OCR or AI implementation was added. Family-consent migrations
-are separate and documented in family-view-demo.md.
+The worker calls `save_raw_frame` with the session ID, UTC capture time, JPEG,
+dimensions, and configured storage and retention. Storage validates the frame
+and active session, atomically renames the JPEG to a private opaque key, then
+commits the metadata. It attempts to remove the JPEG if the metadata write
+fails before commit and retains it if the commit outcome is uncertain.
+Retention cleanup runs in bounded batches. Migrations add dimensions, expiry,
+the session/capture index, OCR and object detections, and saved AI questions.
+
+Optional OCR and YOLO enrichment run on saved frames with local models.
+Authorized frame search and AI evidence selection use available JPEGs and their
+metadata. The mounted AI and voice routers use Gemini for visual answers and
+speech transcription. See [AI Assistant setup](../backend/AI_ASSISTANT.md).
 
 ## Implemented HTTP contracts
 
-All routes below require the existing Bearer login token. IDs alone grant no access.
-Family authorization is now implemented: linked-users returns approved camera users
-(and a camera owner's own account). See [family-view-demo.md](family-view-demo.md)
+All `/api/` routes below require the existing Bearer login token. IDs alone
+grant no access.
+The family-only linked-users route returns approved camera users.
+See [family-view-demo.md](family-view-demo.md)
 for login, approval, revocation, migrations and exact demo steps. The former all-users
 viewer shortcut is not used. A pending or revoked request grants no access.
 
@@ -91,7 +98,7 @@ inventing a start timestamp. Creating an active session does not prove video is 
 POST /api/sessions/{id}/token accepts an empty JSON object, checks ownership and
 active state, and returns token, url, room_name. The token lasts five minutes and
 permits only camera publishing into the stored session room (no microphone/data).
-Flutter verifies room_name before connecting. Spoken-question audio remains HTTPS.
+Flutter verifies room_name before connecting and uploads spoken questions to the API.
 POST /api/sessions/{id}/viewer-token checks approved consent and active session, then
 returns the same shape with subscribe-only grants and a 60-second TTL (LiveKit Cloud required).
 Grants/TTL reference: https://docs.livekit.io/reference/python/livekit/api/access_token.html
@@ -100,110 +107,78 @@ POST /api/sessions/{id}/stop is idempotent and returns the full stopped session.
 It preserves the first ended_at timestamp. Flutter retries this on user request if
 network failure prevents confirmation; it always attempts local teardown first.
 
-GET /api/sessions/{id}/status returns the full session plus:
-```json
-{"streaming_active":null,"receiver_state":"unavailable","saved_frame_count":0,"last_frame_at":null}
-```
-Current backend counts existing metadata rows and reports unavailable honestly.
-It cannot attest that legacy manual-upload rows have valid files. No new frames
-are written by this patch. Member 2/3 must change these fields to verified receiver
-telemetry: streaming_active boolean from publisher track state, receiver_state
-waiting/receiving/error/unavailable, count of committed non-expired files+rows,
-and last_frame_at UTC from the last successfully committed sample. Never update
-saved counters when a frame is merely received. UI polls every three seconds and
-labels frames stale after ten seconds. Failed status polling must not imply live.
+`GET /api/sessions/{id}/status` returns the full database session and the following
+fields. An `active` session is open and may be waiting for video or past its
+capture time limit.
+
+| Field | Meaning |
+| --- | --- |
+| `streaming_active` | `true` after a recent frame from the expected owner's camera reaches the receiver. `false` when the receiver confirms no camera track, observes track loss while in the room, or the session is stopped. `null` when the receiver cannot confirm camera activity, including during connection, failures, and capture expiry. Receipt telemetry becomes stale after ten seconds without another sampled frame. |
+| `receiver_state` | `waiting` while connecting or awaiting camera frames, `receiving` while frame receipt is fresh, `disconnected` after track or room loss, `error` if the receiver failed, `stopped` when the session or receiver stops, `expired` at the capture time limit, or `unavailable` when telemetry is missing or stale. |
+| `last_received_at` | UTC receipt time of the last sampled camera frame in the current receiver attempt, including frames rejected for storage. May be present after receipt telemetry goes stale. |
+| `last_frame_rejection` | Latest skipped-sample reason since the last successful save in this attempt, or `null`. Safe codes are `blurry`, `near_duplicate`, `invalid_image`, and `redaction_failed`. |
+| `saved_frame_count`, `last_frame_at` | Count and latest UTC capture time of committed, unexpired frames with available private JPEGs. Receiving or queuing a frame does not increment the count. |
+
+The dashboard polls every three seconds and shows camera receipt and saved
+frames separately. Per-session receiver telemetry is in memory and resets on
+retry or API restart. The public `GET /health` endpoint reports API-managed
+worker task liveness and returns HTTP 503 when the task is unavailable.
 
 GET /api/sessions/{id}/frames returns {"frames":[...]} (latest 100, newest first).
 The dashboard can set `include_highlights=true` to also receive each frame's
 `highlight_id` (the representative frame ID), `ocr_snippet`, and `object_labels`.
 Each frame: id, session_id, captured_at UTC, image_url, width, height. Dimensions
-are currently null for legacy rows; Member 2 supplies actual dimensions after migration.
-No fabricated quality/OCR values. Extra existing processing fields remain optional.
+come from saved metadata and may be null on legacy rows with a valid expiry and
+storage key. `GET /api/sessions/{id}/frames/search` searches available frames by
+time range, OCR text, or object label.
 GET /api/frames/{id}/image authenticates the owner or approved family viewer and serves a private JPEG only
-inside FRAME_STORAGE_ROOT. React fetches with the same Bearer token and uses a
-revoked-on-unmount blob URL. There is no public /stored_frames mount and no POST
-frames endpoint. Do not restore the picker as a production path.
+inside `FRAME_STORAGE_ROOT`. Expired frames, unknown expiry, and missing or
+invalid files are unavailable. React fetches with the same Bearer token and uses
+a revoked-on-unmount blob URL. There is no public media mount or client upload route.
 
-## Required receiver-to-storage contract (Member 2 + Member 3)
+## Historical design targets and open deployment work
 
-Implement in the single existing/planned image pipeline, not another HTTP upload
-path from Flutter. Backend starts exactly one receiver task per created session
-(or uses an idempotent session-ID registry). Subscribe only to that session room's
-owner camera track, using a backend-only subscribe token. Reconcile worker tasks
-on backend restart. Cancel and await receiver tasks on stop, room exit, or expiry.
-The worker decodes video and invokes this agreed raw-storage boundary:
+The original streaming handoff proposed 10 FPS camera publication, one sampled
+JPEG per second, 24-hour retention, and a one-hour capture limit. Flutter caps
+publication at 10 FPS and the receiver uses a fixed one-second sampling interval.
+Retention and maximum capture age are required settings. The proposed
+`FRAME_SAMPLE_INTERVAL_SECONDS`, `FRAME_MAX_SESSION_BYTES`, and
+`FRAME_MAX_JPEG_BYTES` environment variables are not implemented. Storage
+validates JPEG decoding and checks that the dimensions match the metadata.
 
-```python
-async def save_raw_frame(*, session_id: str, captured_at: datetime,
-                         jpeg_bytes: bytes, width: int, height: int
-                         ) -> SavedRawFrame:
-    # Return only after file AND metadata commit; raise on failure.
-    ...
-# SavedRawFrame: id, session_id, captured_at, storage_reference,
-# width, height, expires_at (UTC timestamps)
-```
+Global and per-session disk quotas, storage-exhaustion reporting, automated
+orphan removal, and publisher-disconnect webhook or lease recovery for abrupt
+exits remain deployment work. The orphan detector only reports candidates.
 
-Validate session still active, expected publisher/room, positive dimensions,
-JPEG encoding/size and UTC capture time. Session ID comes from backend task context,
-not untrusted participant metadata. No OCR/AI fields required in this boundary.
-
-Configure FRAME_SAMPLE_INTERVAL_SECONDS=1.0 (reject <1 or non-finite),
-FRAME_RETENTION_HOURS=24, FRAME_MAX_SESSION_SECONDS=3600,
-FRAME_MAX_SESSION_BYTES=268435456 and FRAME_MAX_JPEG_BYTES=2097152 as proposed
-initial deployment defaults. These values are NOT implemented knobs in this checkout;
-Member 2/3 must implement and validate them. Use monotonic sampling, a bounded
-single-frame buffer, drop unsampled/stale frames, and no catch-up bursts. Stop
-sampling on byte/time limits and report the reason; never queue unlimited frames.
-
-Store files outside any public/static tree. Use generated opaque keys under
-FRAME_STORAGE_ROOT (or private object storage), never caller paths. Write JPEG to
-a temporary file, flush and atomically rename to a final private path, then insert
-metadata and commit the transaction. On insert/commit failure roll back and delete
-the new file. If commit outcome is uncertain, reconcile by unique frame ID before
-deleting; do not break a successful row. A periodic reconciler removes expired
-staging/unreferenced files after a grace period to cover crashes between file rename
-and commit. A saved result is emitted only after both durable writes succeed.
-
-Member 2 migration: add only width INTEGER, height INTEGER and expires_at UTC to
-existing frames (image_path is the existing storage reference). Backfill or mark
-legacy rows unavailable, index session_id/captured_at, and retain existing unrelated
-columns. Do not use create_all as a migration. Do not store JPEG bytes in DB rows.
-Cleanup must hide expired metadata immediately, delete expired files and rows with
-retries, and verify both disappear. Enforce global disk quotas as well as per-session
-limits; return receiver error on storage exhaustion. Test deletion and reconciliation.
-The private image endpoint must enforce expires_at after that migration and resolve
-opaque storage keys through Member 2's storage adapter. Restrict signed object URLs
-to short TTL and never return filesystem paths as image URLs.
-
-Session stop now removes publisher and issued viewer identities through LiveKit.
-Consent withdrawal removes the family's issued identities using Cloud token revocation.
-A failed remote disconnect is reported and can be retried; DB denial persists.
-Publisher-disconnected webhook/lease reconciliation for process kills, lost create
-responses and offline exits remains a Member 3 deployment task. Cancel receiver tasks
-on stop when the receiver is integrated. No receiver/storage pipeline was added.
+Session stop persists the stopped state and attempts to remove the publisher
+and issued viewer identities through LiveKit. The supervisor stops the receiver
+on reconciliation. Consent withdrawal persists denial and revokes the family's
+issued viewer identities through LiveKit Cloud. Failed remote disconnects are
+reported and may be retried.
 
 ## Setup and verification
 
-Backend: set LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET on server only, and
-FRAME_STORAGE_ROOT to private storage (legacy relative image_path values resolve
-from backend working directory). database.py now requires DATABASE_URL and auth.py requires JWT_SECRET_KEY;
-run the explicit migrations before serving. No production credentials were added to either client.
-Flutter: --dart-define=USE_MOCK=false --dart-define=API_BASE_URL=<backend URL>.
-USE_MOCK=true simulates session controls without opening a camera/LiveKit connection;
-mock session/status/frame calls do not contact the backend. Camera denial is explicit.
-The screen stops on application pause; use a device to validate camera permissions,
+Apply the migrations and start Uvicorn with one worker and one API replica.
+Configure server-side LiveKit credentials, a private `FRAME_STORAGE_ROOT`,
+database and JWT settings, and the capture/cleanup settings in the
+[backend setup guide](../README.md#backend-setup). Set `GEMINI_API_KEY` for AI questions.
+Run Flutter with `--dart-define=USE_MOCK=false --dart-define=API_BASE_URL=<backend URL>`.
+`USE_MOCK=true` simulates session controls without opening the camera or connecting
+to LiveKit. Camera denial is explicit. The screen stops on application pause.
+Use a device to validate camera permissions,
 reconnection, back gesture, backgrounding and repeated stop while connecting.
-React: VITE_USE_MOCK=false and VITE_API_BASE_URL=<backend URL>. The dashboard login now calls setAccessToken(token), handles expired
-tokens, and clears it on logout. See family-view-demo.md for seeded accounts. No development placeholder Bearer token is sent.
+React uses `VITE_USE_MOCK=false` and `VITE_API_BASE_URL=<backend URL>`.
+The dashboard stores the login token in sessionStorage and clears it on
+unauthorized responses or logout. See [demo accounts](family-view-demo.md).
 Use HTTPS on devices/deployment. Android default release configuration blocks HTTP;
 use HTTPS or an explicitly scoped development network-security configuration.
 
-Acceptance with Members 2/3: run backend and LiveKit, publish camera, verify correct
-room and no microphone track, receive JPEG at <=1 Hz, check file+row+dimensions+UTC,
-force disk/DB errors and verify compensation, expire/delete files, check unauthorized
-media/session requests, stop/back/background during each startup stage, sever network,
-and verify worker and session recovery. None of those live end-to-end checks have
-been performed in this checkout.
+Live acceptance still needs to verify camera-only publication, sampling at
+most once per second, JPEG and metadata persistence, rollback and retention
+under disk or database errors, and denial of unauthorized media and session
+requests. Device tests should also exercise stop, back navigation,
+backgrounding, and recovery after network loss. See the
+[offline checks](../README.md#offline-backend-verification).
 
 ## Historical checks for the original streaming-only change
 

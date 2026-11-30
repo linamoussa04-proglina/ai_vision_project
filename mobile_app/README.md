@@ -1,17 +1,17 @@
-# ai_vision_mobile
+# AI Vision Assistant mobile app
 
-A new Flutter project.
+Start the [backend](../README.md#backend-setup), then run from `mobile_app/`.
+The example uses an Android emulator. On a physical device, use a backend URL
+reachable from that device. Use HTTPS for deployed builds.
 
-## Getting Started
+```powershell
+flutter pub get
+flutter run --dart-define=USE_MOCK=false --dart-define=API_BASE_URL=http://10.0.2.2:8000
+```
 
-This project is a starting point for a Flutter application.
-
-A few resources to get you started if this is your first Flutter project:
-
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+The live camera screen records M4A questions, submits them with `language=auto`,
+and displays answers with optional device speech. AI questions and answers
+support English and French. The `auto` option selects French when detected in
+the transcript and defaults to English otherwise. Arabic AI questions and answers
+are unsupported.
+See the [API contract](../shared/api-contracts.md#ai-question-endpoints).
