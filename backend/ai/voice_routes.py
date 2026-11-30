@@ -1,5 +1,7 @@
 """Authenticated audio-question upload and question status endpoints."""
 
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -76,7 +78,7 @@ async def read_audio_upload(request):
 def create_voice_router(*, authorize_session, session_factory, storage_root, client_factory=None):
     router = APIRouter(route_class=PrivateQuestionRoute)
 
-    def process_saved_question(question_id, requester_id, session_id, language, audio_bytes):
+    def process_saved_question(question_id, requester_id, session_id, language, audio_bytes, question_at):
         def save_status(status, expected_status, **values):
             with session_factory() as db:
                 return update_question(
@@ -105,6 +107,7 @@ def create_voice_router(*, authorize_session, session_factory, storage_root, cli
                     storage_root=storage_root,
                     client_factory=client_factory,
                     on_transcribed=save_transcription,
+                    question_at=question_at,
                 )
                 require_question_access(authorize_session, session_id, requester_id, db)
                 update_question(
@@ -135,6 +138,8 @@ def create_voice_router(*, authorize_session, session_factory, storage_root, cli
         background_tasks: BackgroundTasks,
         requester_id: str = Depends(get_current_user),
     ):
+        question_at = datetime.now(timezone.utc)
+
         def check_access():
             with session_factory() as db:
                 require_question_access(authorize_session, session_id, requester_id, db)
@@ -149,7 +154,7 @@ def create_voice_router(*, authorize_session, session_factory, storage_root, cli
         audio_bytes, language = await read_audio_upload(request)
         question = await run_in_threadpool(save_question)
         background_tasks.add_task(
-            process_saved_question, question["id"], requester_id, session_id, language, audio_bytes,
+            process_saved_question, question["id"], requester_id, session_id, language, audio_bytes, question_at,
         )
         return question
 

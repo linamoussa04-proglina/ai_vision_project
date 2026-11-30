@@ -51,7 +51,6 @@ function FrameCard({ frame }: { frame: Frame }) {
       <ProtectedImage frame={frame} captureTime={captureTime} />
       <figcaption>
         <time dateTime={frame.captured_at ?? undefined}>{captureTime}</time>
-        {frame.ocr_snippet && <p className="frame-ocr">{frame.ocr_snippet}</p>}
       </figcaption>
     </figure>
   );

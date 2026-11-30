@@ -8,6 +8,7 @@ import numpy as np
 
 DEFAULT_MIN_SHARPNESS = 100.0
 DEFAULT_DUPLICATE_THRESHOLD = 0.95
+REFRESH_SHARPNESS_FRACTION = 0.25
 
 # Experimental local-change settings. Calibrate against representative recordings.
 _LOCAL_PREVIEW_SIZE = (256, 144)
@@ -52,7 +53,9 @@ class FrameSelector:
         self._duplicate_threshold = duplicate_threshold
         self._previous: tuple[np.ndarray, np.ndarray] | None = None
 
-    def select(self, pixels: np.ndarray | None) -> FrameDecision:
+    def select(
+        self, pixels: np.ndarray | None, *, refresh: bool = False, allow_soft_refresh: bool = False,
+    ) -> FrameDecision:
         """Accept uint8 grayscale or RGB pixels."""
         if (
             not isinstance(pixels, np.ndarray)
@@ -69,7 +72,12 @@ class FrameSelector:
             gray = cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY) if pixels.ndim == 3 else pixels
             sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
             if sharpness < self._minimum_sharpness:
-                return FrameDecision(False, sharpness, None, "blurry")
+                if (
+                    not refresh or not allow_soft_refresh
+                    or sharpness < self._minimum_sharpness * REFRESH_SHARPNESS_FRACTION
+                ):
+                    return FrameDecision(False, sharpness, None, "blurry")
+                reason = "soft_refresh"
             thumbnail = cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA)
             local_preview = cv2.resize(gray, _LOCAL_PREVIEW_SIZE, interpolation=cv2.INTER_AREA)
             if self._previous is not None:
@@ -78,9 +86,13 @@ class FrameSelector:
                 similarity = 1.0 - float(cv2.absdiff(thumbnail, previous_thumbnail).mean()) / 255.0
                 if similarity >= self._duplicate_threshold:
                     difference = cv2.absdiff(local_preview, previous_local_preview)
-                    if not _has_local_change(difference):
+                    if _has_local_change(difference):
+                        if reason != "soft_refresh":
+                            reason = "local_change"
+                    elif not refresh:
                         return FrameDecision(False, sharpness, similarity, "near_duplicate")
-                    reason = "local_change"
+                    elif reason != "soft_refresh":
+                        reason = "refresh"
         except cv2.error:
             return FrameDecision(False, None, None, "invalid_image")
 

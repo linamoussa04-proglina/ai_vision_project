@@ -111,7 +111,7 @@ class ApiClient {
       return {'user_id': 'user_demo_01', 'role': 'camera_user'};
     }
     final res = await http.post(
-      _uri('/api/login'),
+      _uri('/api/mobile/login'),
       headers: {'Content-Type': 'application/x-www-form-urlencoded'},
       body: {'username': username, 'password': password},
     ).timeout(_timeout);
@@ -133,8 +133,30 @@ class ApiClient {
       throw ApiException(
           'Registration requires the real backend. Disable mock mode.');
     }
-    return _postJson('/api/register',
-        {'username': username.trim(), 'password': password, 'role': role});
+    final path =
+        role == 'family_member' ? '/api/family/register' : '/api/register';
+    return _postJson(path, {'username': username.trim(), 'password': password});
+  }
+
+  Future<Map<String, dynamic>> pairFamilyAccount(
+      String username, String password, String cameraUsername) async {
+    if (AppConfig.useMock) {
+      throw ApiException(
+          'Pairing requires the real backend. Disable mock mode.');
+    }
+    final response = await http.post(
+      _uri('/api/family/setup/pair'),
+      body: {
+        'username': username.trim(),
+        'password': password,
+        'camera_username': cameraUsername.trim(),
+      },
+    ).timeout(_timeout);
+    if (response.statusCode == 401) {
+      throw ApiException('Incorrect family username or password.',
+          statusCode: 401);
+    }
+    return _handleJson(response);
   }
 
   Future<List<Map<String, dynamic>>> familyLinks() async {

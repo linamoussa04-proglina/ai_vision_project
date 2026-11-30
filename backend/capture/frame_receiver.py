@@ -11,6 +11,7 @@ from typing import Protocol
 from numpy import ndarray
 
 from backend.capture.frame_selection import FrameSelector
+from backend.frames.image_preprocessing import LowLightCorrection
 
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,9 @@ async def receive_frames(
     stop: asyncio.Event,
     selector: FrameSelector | None = None,
     encode_redacted_jpeg: Callable[[ndarray], bytes] | None = None,
+    low_light: LowLightCorrection | None = None,
+    encode_rescued_jpeg: Callable[[ndarray, ndarray], bytes] | None = None,
+    refresh_interval: float | None = None,
 ) -> None:
     """Receive until stopped, inactive, or disconnected.
 
@@ -93,6 +97,9 @@ async def receive_frames(
         if not await session_is_active() or stop.is_set():
             return
         last_sample = float("-inf")
+        last_saved = float("-inf")
+        last_quality_warning = float("-inf")
+        first_sample = None
         redaction_failed = False
         async with connect_room() as room:
             if room.name != expected_room:
@@ -108,26 +115,56 @@ async def receive_frames(
                     continue
                 async with open_stream(track) as frames:
                     async for frame in frames:
-                        if stop.is_set() or not await session_is_active():
+                        if stop.is_set():
                             return
                         now = monotonic()
                         if now - last_sample < 1.0:
                             continue
                         last_sample = now
+                        if first_sample is None:
+                            first_sample = now
+                        if not await session_is_active() or stop.is_set():
+                            return
                         pixels = None
                         if selector is not None or encode_redacted_jpeg is not None:
                             try:
                                 pixels = frame.rgb_pixels
                             except ValueError:
                                 continue
-                        if selector is not None and not selector.select(pixels).keep:
-                            continue
+                        rescued = None
+                        if selector is not None:
+                            refresh = refresh_interval is not None and now - last_saved >= refresh_interval
+                            decision = selector.select(pixels, refresh=refresh)
+                            candidate = pixels
+                            if decision.reason == "blurry" and pixels is not None:
+                                if low_light is not None and encode_rescued_jpeg is not None:
+                                    candidate = await asyncio.to_thread(low_light.apply, pixels)
+                                    if candidate is not pixels:
+                                        decision = selector.select(candidate, refresh=refresh)
+                                if decision.reason == "blurry" and refresh:
+                                    decision = selector.select(candidate, refresh=True, allow_soft_refresh=True)
+                            if not decision.keep:
+                                if (
+                                    refresh and now - max(first_sample, last_saved) >= 10
+                                    and now - last_quality_warning >= 15
+                                ):
+                                    logger.warning(
+                                        "No usable camera frame for at least ten seconds (last decision: %s, sharpness: %s)",
+                                        decision.reason, decision.sharpness_score,
+                                    )
+                                    last_quality_warning = now
+                                continue
+                            if candidate is not pixels:
+                                rescued = candidate
                         captured_at = datetime.now(timezone.utc)
                         if encode_redacted_jpeg is not None:
                             if pixels is None:
                                 continue
                             try:
-                                jpeg_bytes = await asyncio.to_thread(encode_redacted_jpeg, pixels)
+                                if rescued is not None and encode_rescued_jpeg is not None:
+                                    jpeg_bytes = await asyncio.to_thread(encode_rescued_jpeg, pixels, rescued)
+                                else:
+                                    jpeg_bytes = await asyncio.to_thread(encode_redacted_jpeg, pixels)
                             except Exception:
                                 if not redaction_failed:
                                     logger.warning("Skipping saved frames because face redaction failed")
@@ -145,6 +182,7 @@ async def receive_frames(
                             width=frame.width,
                             height=frame.height,
                         ))
+                        last_saved = now
 
     if stop.is_set():
         return

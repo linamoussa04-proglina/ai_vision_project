@@ -14,12 +14,12 @@ although login trimmed them; both clients defaulted to mock mode and mobile mock
 registration reported success without creating an account. Mobile had no inline
 registration rules and rendered raw FastAPI validation data as an opaque error.
 
-Both forms now POST JSON to `/api/register` with `username`, `password`, and `role`.
-The backend trims usernames and accepts only `camera_user` or `family_member`.
-Omitting role still creates a camera user for existing integrations. Other role
-values receive 422. Username: 1-80 ASCII letters, digits, underscores, dots or
+The mobile form posts JSON with `username` and `password` to `/api/register`
+for camera sign-up or `/api/family/register` for family sign-up. The server
+assigns the role for each endpoint and rejects a client-supplied role.
+Username: 1-80 ASCII letters, digits, underscores, dots or
 hyphens, case-sensitive as before. Password: at least 8 Unicode code points and
-at most 72 UTF-8 bytes, without trimming. Both clients apply these rules and show
+at most 72 UTF-8 bytes, without trimming. The mobile form applies these rules and shows
 server validation errors accessibly. Bcrypt hashing and existing login hashes are
 preserved. The unique username constraint and an IntegrityError rollback protect
 concurrent duplicate requests; account IDs now use full UUIDs. Registration creates
@@ -41,6 +41,10 @@ Dashboard retains its bearer token in sessionStorage, scoped to the browser tab,
 and validates it with `/api/me` after reload. Unauthorized responses clear it.
 Closing the tab ends that persistence. Logout clears client state immediately and
 attempts the existing viewer-disconnect API.
+
+Family users can use the mobile setup form to request access by camera username.
+It checks their credentials for that request and issues no mobile session token.
+They use the same credentials to sign in to the dashboard.
 
 This backend has access tokens only, with the existing one-hour expiry. There is
 no refresh-token API, so this update does not invent one or extend token lifetime.

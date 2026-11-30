@@ -178,6 +178,25 @@ class AuthorizedFrameSearchTests(unittest.TestCase):
     def test_expiry_rules_exclude_expired_and_unknown_rows(self):
         self.assertEqual([item.frame_id for item in self.search(object_label="bottle")], ["new"])
 
+    def test_live_evidence_excludes_old_frames_and_explicit_history_stays_available(self):
+        self.assertEqual(self.search(active_frame_max_age=timedelta(seconds=10)), [])
+        self.assertEqual(
+            [item.frame_id for item in self.search(active_frame_max_age=timedelta(minutes=3))], ["new"],
+        )
+        self.assertEqual(
+            [item.frame_id for item in self.search(
+                active_frame_max_age=timedelta(minutes=6), question_at=NOW - timedelta(minutes=3),
+            )],
+            ["old"],
+        )
+        cutoff = NOW - timedelta(minutes=7)
+        self.assertEqual(
+            [item.frame_id for item in self.search(
+                active_frame_max_age=timedelta(seconds=10), start_at=cutoff, end_at=cutoff,
+            )],
+            ["old"],
+        )
+
     def test_results_contain_only_expected_metadata_and_a_protected_relative_url(self):
         result, = self.search(limit=1)
         self.assertEqual(asdict(result), {

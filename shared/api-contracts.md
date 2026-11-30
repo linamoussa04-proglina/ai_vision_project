@@ -3,9 +3,15 @@
 See [app-improvements.md](app-improvements.md) for the current registration,
 secure session restoration and direct camera controls. See [AI question endpoints](#ai-question-endpoints)
 for the current voice and text contracts.
-POST /api/register accepts username, password and optional role (camera_user or
-family_member, default camera_user). Passwords use bcrypt; registration never
-grants viewing access. Existing session and consent contracts below are preserved.
+`POST /api/register` creates camera accounts and `POST /api/family/register`
+creates family accounts. Both accept JSON `username` and `password`. The server
+assigns the role and rejects extra fields. Passwords use bcrypt.
+`POST /api/mobile/login` accepts camera credentials, and
+`POST /api/dashboard/login` accepts family credentials. Mobile family setup
+posts form fields `username`, `password`, and `camera_username` to
+`POST /api/family/setup/pair`. This uses the existing consent request and
+returns its status without issuing a session token. Approval is required for
+viewing access.
 
 ## AI question endpoints
 

@@ -1,7 +1,7 @@
 """Run OCR on an existing private JPEG and persist the detections."""
 
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from backend.frames.frame_access import available_frame_path, open_private_jpeg, resolve_private_jpeg
 from models import Frame
 from backend.enrichment.ocr_processing import OCRProcessor
+from backend.enrichment.ocr_preprocessing import OCRPreprocessor
 from backend.enrichment.ocr_storage import OCRFrameUnavailableError, OCRStorageError, save_ocr_results
 
 
@@ -31,6 +32,7 @@ def process_stored_frame(
     session_factory: Callable[[], Session],
     processor: OCRProcessor,
     clock: Callable[[], datetime] = _utc_now,
+    preprocessor: OCRPreprocessor | None = None,
 ) -> int:
     """Process a trusted frame ID using the configured root and fresh sessions.
 
@@ -56,7 +58,9 @@ def process_stored_frame(
         raise OCRFrameUnavailableError("Frame is unavailable for OCR")
 
     with closing(_decode_jpeg(path, frame.width, frame.height)) as pixels:
-        detections = list(processor.recognize(pixels))
+        prepared = preprocessor.prepare(pixels) if preprocessor is not None else pixels
+        with closing(prepared) if prepared is not pixels else nullcontext(pixels):
+            detections = list(processor.recognize(prepared))
 
     if resolve_private_jpeg(storage_root=storage_root, storage_key=frame.image_path) is None:
         raise OCRFrameUnavailableError("Frame is unavailable for OCR")

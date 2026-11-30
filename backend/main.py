@@ -8,7 +8,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import List, Literal
 
-from fastapi import FastAPI, Depends, HTTPException, File, Query, Request, UploadFile, status
+from fastapi import FastAPI, Depends, Form, HTTPException, File, Query, Request, UploadFile, status
 from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,7 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from livekit import api
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 import aiohttp
 from anyio import AsyncFile
@@ -73,6 +73,8 @@ def owned_session(session_id, user_id, db):
     ).first()
     if session is None:
         raise HTTPException(404, "Session not found")
+    if account(user_id, db).role != "camera_user":
+        raise HTTPException(403, "Camera account required")
     return session
 
 
@@ -87,9 +89,9 @@ def session_payload(session):
 
 
 class Registration(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     username: str = Field(min_length=1, max_length=80, pattern=r"^[a-zA-Z0-9_.-]+$")
     password: str = Field(min_length=8, max_length=72)
-    role: Literal['camera_user', 'family_member'] = 'camera_user'
 
     @field_validator('username', mode='before')
     @classmethod
@@ -114,7 +116,7 @@ def account(user_id, db):
 def can_view(camera_id, requester, db):
     user = account(requester, db)
     if camera_id == requester:
-        return True
+        return user.role == "camera_user"
     return user.role == "family_member" and db.query(models.FamilyLink).filter_by(
         camera_user_id=camera_id, family_user_id=requester, status="approved").with_for_update().first() is not None
 
@@ -163,6 +165,15 @@ async def disconnect_viewers(session, db, user_filter=None, publisher=False):
 # --- AUTHENTICATION ---
 @app.post("/api/register")
 def register(user_data: "Registration", db: Session = Depends(get_db)):
+    return _register(user_data, db, role="camera_user")
+
+
+@app.post("/api/family/register")
+def register_family(user_data: Registration, db: Session = Depends(get_db)):
+    return _register(user_data, db, role="family_member")
+
+
+def _register(user_data: Registration, db: Session, *, role: Literal["camera_user", "family_member"]):
     if db.query(models.User).filter(models.User.username == user_data.username).first():
         raise HTTPException(status_code=400, detail="Username already registered")
     
@@ -170,7 +181,7 @@ def register(user_data: "Registration", db: Session = Depends(get_db)):
         id=f"user_{uuid.uuid4().hex}",
         username=user_data.username,
         hashed_password=auth.get_password_hash(user_data.password),
-        role=user_data.role
+        role=role
     )
     db.add(new_user)
     try:
@@ -182,10 +193,33 @@ def register(user_data: "Registration", db: Session = Depends(get_db)):
 
 @app.post("/api/login")
 def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    return _login_result(_authenticate(form_data, db))
+
+
+@app.post("/api/dashboard/login")
+def dashboard_login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    user = _authenticate(form_data, db)
+    if user.role != "family_member":
+        raise HTTPException(403, "The family dashboard is for family member accounts. Use the mobile app with a camera account.")
+    return _login_result(user)
+
+
+@app.post("/api/mobile/login")
+def mobile_login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    user = _authenticate(form_data, db)
+    if user.role != "camera_user":
+        raise HTTPException(403, "Use Set up family sharing in the mobile app or sign in on the family dashboard.")
+    return _login_result(user)
+
+
+def _authenticate(form_data: OAuth2PasswordRequestForm, db: Session):
     user = db.query(models.User).filter(models.User.username == form_data.username.strip()).first()
     if not user or not auth.verify_password(form_data.password, user.hashed_password):
         raise HTTPException(status_code=401, detail="Incorrect username or password")
+    return user
     
+
+def _login_result(user):
     access_token = auth.create_access_token(data={"sub": user.id, "role": user.role})
     return {
         "access_token": access_token, 
@@ -257,9 +291,10 @@ def session_status(session_id: str, user_id: str = Depends(auth.get_current_user
 # --- DASHBOARD & VIEWER ---
 @app.get("/api/me/linked-users")
 def get_linked_users(user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
-    account(user_id, db)
+    if account(user_id, db).role != "family_member":
+        raise HTTPException(403, "Only family members can list linked camera users")
     links = db.query(models.FamilyLink).filter_by(family_user_id=user_id, status="approved").all()
-    ids = [link.camera_user_id for link in links] + [user_id]
+    ids = [link.camera_user_id for link in links]
     users = db.query(models.User).filter(models.User.id.in_(ids), models.User.role == "camera_user").all()
     return [{"id": u.id, "display_name": u.username, "role": u.role,
              "has_active_session": db.query(models.CameraSession).filter_by(user_id=u.id, status="active").first() is not None} for u in users]
@@ -497,14 +532,26 @@ class LinkRequest(BaseModel):
 
 @app.post("/api/family-links")
 def request_link(body: LinkRequest, user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
-    if account(user_id, db).role != "family_member":
+    return _request_link(body.camera_username, account(user_id, db), db)
+
+
+@app.post("/api/family/setup/pair")
+def pair_family_account(
+    camera_username: str = Form(), form_data: OAuth2PasswordRequestForm = Depends(),
+    db: Session = Depends(get_db),
+):
+    return _request_link(camera_username, _authenticate(form_data, db), db)
+
+
+def _request_link(camera_username: str, family_user: models.User, db: Session):
+    if family_user.role != "family_member":
         raise HTTPException(403, "Family account required")
-    camera = db.query(models.User).filter_by(username=body.camera_username, role="camera_user").first()
+    camera = db.query(models.User).filter_by(username=camera_username.strip(), role="camera_user").first()
     if camera is None:
         raise HTTPException(404, "Camera account not found")
-    link = db.query(models.FamilyLink).filter_by(camera_user_id=camera.id, family_user_id=user_id).first()
+    link = db.query(models.FamilyLink).filter_by(camera_user_id=camera.id, family_user_id=family_user.id).first()
     if link is None:
-        link = models.FamilyLink(id=uuid.uuid4().hex, camera_user_id=camera.id, family_user_id=user_id, status="pending")
+        link = models.FamilyLink(id=uuid.uuid4().hex, camera_user_id=camera.id, family_user_id=family_user.id, status="pending")
         db.add(link)
     # Revoked consent cannot be re-enabled by the requester. Owner can approve again.
     db.commit()

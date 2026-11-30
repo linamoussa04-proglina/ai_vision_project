@@ -444,6 +444,20 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
             ]),
         body: SafeArea(
             child: ListView(padding: const EdgeInsets.all(24), children: [
+          FilledButton.icon(
+            onPressed: (_starting || _session != null || _live
+                ? () => unawaited(_stop())
+                : () => unawaited(_begin())),
+            icon: Icon(_session != null || _live
+                ? Icons.stop_circle_outlined
+                : Icons.videocam_outlined),
+            label: Text(_starting
+                ? 'Cancel starting session'
+                : _session != null || _live
+                    ? 'Stop Live Session'
+                    : 'Start Live Session'),
+          ),
+          const SizedBox(height: 24),
           Container(
             padding: const EdgeInsets.all(24),
             decoration: BoxDecoration(
@@ -486,20 +500,6 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
                               Theme.of(context).colorScheme.onErrorContainer)),
                 )),
           ],
-          const SizedBox(height: 24),
-          FilledButton.icon(
-            onPressed: (_starting || _session != null || _live
-                ? () => unawaited(_stop())
-                : () => unawaited(_begin())),
-            icon: Icon(_session != null || _live
-                ? Icons.stop_circle_outlined
-                : Icons.videocam_outlined),
-            label: Text(_starting
-                ? 'Cancel starting session'
-                : _session != null || _live
-                    ? 'Stop Live Session'
-                    : 'Start Live Session'),
-          ),
           const SizedBox(height: 24),
           OutlinedButton.icon(
             onPressed:

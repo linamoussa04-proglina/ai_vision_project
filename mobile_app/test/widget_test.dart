@@ -32,6 +32,21 @@ void main() {
     expect(find.text('Start Live Session'), findsNothing);
   });
 
+  testWidgets('Family setup opens only the pairing form', (tester) async {
+    await tester.pumpWidget(const AiVisionApp());
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Set up family sharing'));
+    await tester.tap(find.text('Set up family sharing'));
+    await tester.pumpAndSettle();
+    expect(find.text('Camera username'), findsOneWidget);
+    expect(find.text('Request access'), findsOneWidget);
+    expect(find.text('Start Live Session'), findsNothing);
+    await tester.ensureVisible(find.text('Back to sign in'));
+    await tester.tap(find.text('Back to sign in'));
+    await tester.pumpAndSettle();
+    expect(find.text('Sign in'), findsOneWidget);
+  });
+
   testWidgets('Password visibility has explicit accessible labels',
       (tester) async {
     await tester.pumpWidget(const AiVisionApp());

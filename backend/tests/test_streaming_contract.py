@@ -164,6 +164,32 @@ class StreamingContract(unittest.TestCase):
             db.add_all(frames)
             db.commit()
 
+    def test_dashboard_login_accepts_only_family_members(self):
+        password = "test-password"
+        with Session.begin() as db:
+            db.get(models.User, "owner").hashed_password = main.auth.get_password_hash(password)
+            db.add(models.User(
+                id="family", username="family", role="family_member",
+                hashed_password=main.auth.get_password_hash(password),
+            ))
+
+        camera = {"username": "camera", "password": password}
+        rejected = self.client.post("/api/dashboard/login", camera, form=True)
+        self.assertEqual(rejected.status_code, 403)
+        self.assertNotIn("access_token", rejected.json())
+        self.assertEqual(self.client.post("/api/login", camera, form=True).json()["role"], "camera_user")
+        self.assertEqual(self.client.get("/api/me/linked-users").status_code, 403)
+        self.assertEqual(self.client.post(
+            "/api/dashboard/login", {"username": "camera", "password": "wrong"}, form=True,
+        ).status_code, 401)
+
+        family = self.client.post(
+            "/api/dashboard/login", {"username": "family", "password": password}, form=True,
+        )
+        self.assertEqual(family.status_code, 200)
+        self.assertEqual(family.json()["role"], "family_member")
+        self.assertTrue(family.json()["access_token"])
+
     def test_create_token_stop_contract(self):
         session = self.create()
         self.assertIsNotNone(session["started_at"])
@@ -441,7 +467,8 @@ class StreamingContract(unittest.TestCase):
         main.app.dependency_overrides.clear()
         password = 'a-valid-password'
         for role in ('camera_user', 'family_member'):
-            response = self.client.post('/api/register', {'username': f'  new_{role}  ', 'password': password, 'role': role})
+            path = '/api/register' if role == 'camera_user' else '/api/family/register'
+            response = self.client.post(path, {'username': f'  new_{role}  ', 'password': password})
             self.assertEqual(response.status_code, 200)
             response = self.client.post('/api/login', {'username': f' new_{role} ', 'password': password}, form=True)
             self.assertEqual(response.status_code, 200)
@@ -462,8 +489,123 @@ class StreamingContract(unittest.TestCase):
                        {'password': '\u00e9' * 37}, {'username': ' '}, {'username': 'a' * 81}):
             response = self.client.post('/api/register', {'username': 'invalid', 'password': password, **fields})
             self.assertEqual(response.status_code, 422, fields)
+        for path, role in (('/api/register', 'family_member'), ('/api/family/register', 'camera_user')):
+            response = self.client.post(path, {'username': 'wrong_role', 'password': password, 'role': role})
+            self.assertEqual(response.status_code, 422)
         with Session() as db:
             self.assertEqual(db.query(models.User).count(), 4)
+
+    def test_mobile_pairing_and_dashboard_access_with_real_account_tokens(self):
+        main.app.dependency_overrides.clear()
+        from backend.ai import ai_routes, voice_routes
+
+        # Keep the API and both question routers on the same isolated database.
+        main.app.dependency_overrides.update({
+            ai_routes.get_db: get_db,
+            voice_routes.get_db: get_db,
+        })
+        self.enterContext(patch.object(main.database, 'SessionLocal', Session, create=True))
+        password = 'a-valid-password'
+
+        def register(path, username):
+            response = self.client.post(path, {'username': username, 'password': password})
+            self.assertEqual(response.status_code, 200)
+            return {'username': username, 'password': password}
+
+        def sign_in(path, credentials):
+            response = self.client.post(path, credentials, form=True)
+            self.assertEqual(response.status_code, 200)
+            return response.json(), {'Authorization': 'Bearer ' + response.json()['access_token']}
+
+        camera = register('/api/register', 'new_camera')
+        other = register('/api/register', 'other_camera')
+        family = register('/api/family/register', 'new_family')
+        unpaired = register('/api/family/register', 'unpaired')
+        camera_identity, camera_auth = sign_in('/api/mobile/login', camera)
+        _, other_auth = sign_in('/api/mobile/login', other)
+        _, unpaired_auth = sign_in('/api/dashboard/login', unpaired)
+        mobile_denial = self.client.post('/api/mobile/login', family, form=True)
+        self.assertEqual(mobile_denial.status_code, 403)
+        self.assertNotIn('access_token', mobile_denial.json())
+
+        session = self.client.post('/api/sessions', headers=camera_auth).json()
+        other_session = self.client.post('/api/sessions', headers=other_auth).json()
+        session_url = f"/api/sessions/{session['id']}"
+        other_url = f"/api/sessions/{other_session['id']}"
+        root, jpeg = self.private_media()
+        frame = self.frame_fixture(session['id'], root, jpeg)
+        other_frame = self.frame_fixture(other_session['id'], root, jpeg, number=2)
+        frame_url = f'/api/frames/{frame.id}/image'
+        other_frame_url = f'/api/frames/{other_frame.id}/image'
+        self.seed_frames(frame, other_frame)
+
+        pair_path = '/api/family/setup/pair'
+        pair_request = {**family, 'camera_username': camera['username']}
+        self.assertEqual(self.client.post(
+            pair_path, {**camera, 'camera_username': other['username']}, form=True,
+        ).status_code, 403)
+        self.assertEqual(self.client.post(pair_path, {**pair_request, 'password': 'wrong'}, form=True).status_code, 401)
+        paired = self.client.post(pair_path, pair_request, form=True)
+        self.assertEqual(paired.status_code, 200)
+        link = paired.json()
+        self.assertEqual(link['status'], 'pending')
+        self.assertNotIn('access_token', link)
+
+        family_identity, family_auth = sign_in('/api/dashboard/login', family)
+        self.assertEqual(self.client.get('/api/family-links', headers=family_auth).json(), [link])
+        self.assertEqual(self.client.get(frame_url, headers=family_auth).status_code, 404)
+        self.assertEqual(self.client.post(session_url + '/viewer-token', headers=family_auth).status_code, 404)
+        approve = f"/api/family-links/{link['id']}/approve"
+        self.assertEqual(self.client.post(approve, headers=family_auth).status_code, 404)
+        self.assertEqual(self.client.post(approve, headers=camera_auth).json()['status'], 'approved')
+        self.assertEqual(self.client.get(
+            '/api/me/linked-users', headers=family_auth,
+        ).json()[0]['id'], camera_identity['user_id'])
+        active_url = f"/api/users/{camera_identity['user_id']}/active-session"
+        self.assertEqual(self.client.get(active_url, headers=family_auth).json()['id'], session['id'])
+        self.assertEqual(self.client.get(active_url, headers=unpaired_auth).status_code, 403)
+        self.assertEqual(self.client.get('/api/me/linked-users', headers=unpaired_auth).json(), [])
+        self.assertEqual(self.client.get(session_url + '/frames', headers=family_auth).json()['frames'][0]['id'], frame.id)
+        self.assertEqual(self.client.get(frame_url, headers=family_auth).body, jpeg)
+        self.assertEqual(self.client.post('/api/sessions', headers=family_auth).status_code, 403)
+        self.assertEqual(self.client.post(session_url + '/token', headers=family_auth).status_code, 404)
+
+        with Session.begin() as db:
+            db.add(models.CameraSession(id='legacy', user_id=family_identity['user_id'], status='active'))
+        self.assertEqual(self.client.post('/api/sessions/legacy/token', headers=family_auth).status_code, 403)
+        self.assertEqual(self.client.post('/api/sessions/legacy/stop', headers=family_auth).status_code, 403)
+
+        from jose import jwt
+        publisher = self.client.post(session_url + '/token', headers=camera_auth)
+        viewer = self.client.post(session_url + '/viewer-token', headers=family_auth)
+        self.assertEqual((publisher.status_code, viewer.status_code), (200, 200))
+        publisher_claims, viewer_claims = (
+            jwt.decode(response.json()['token'], main.LIVEKIT_API_SECRET,
+                       algorithms=['HS256'], issuer=main.LIVEKIT_API_KEY)['video']
+            for response in (publisher, viewer)
+        )
+        self.assertTrue(publisher_claims['canPublish'])
+        self.assertFalse(viewer_claims['canPublish'])
+        self.assertTrue(viewer_claims['canSubscribe'])
+        self.assertEqual(publisher_claims['room'], session['livekit_room_name'])
+        self.assertEqual(viewer_claims['room'], session['livekit_room_name'])
+        self.assertEqual(self.client.post(other_url + '/token', headers=camera_auth).status_code, 404)
+
+        for auth_headers, url, image_url in (
+            (family_auth, other_url, other_frame_url),
+            (unpaired_auth, session_url, frame_url),
+            (other_auth, session_url, frame_url),
+        ):
+            self.assertEqual(self.client.get(url + '/status', headers=auth_headers).status_code, 404)
+            self.assertEqual(self.client.get(url + '/frames', headers=auth_headers).status_code, 404)
+            self.assertEqual(self.client.get(image_url, headers=auth_headers).status_code, 404)
+            self.assertEqual(self.client.post(url + '/viewer-token', headers=auth_headers).status_code, 404)
+            self.assertEqual(self.client.get(url + '/questions', headers=auth_headers).status_code, 404)
+            self.assertEqual(self.client.post(
+                url + '/questions/text', {'question': 'What is there?'}, headers=auth_headers,
+            ).status_code, 404)
+            audio = self.client.post(url + '/questions/audio', headers=auth_headers)
+            self.assertEqual(audio.status_code, 404, audio.json())
 
     def test_family_consent_and_server_disconnect(self):
         with Session() as db:

@@ -17,10 +17,15 @@ export function setUnauthorizedHandler(handler: (() => void) | null) { onUnautho
 function expired(status: number) { if (status === 401 && accessToken) onUnauthorized?.(); }
 export interface LoginResult { access_token: string; token_type: string; user_id: string; role: string; }
 export async function login(username: string, password: string): Promise<LoginResult> {
-  const res = await fetch(`${BASE}/api/login`, { method: 'POST',
+  const res = await fetch(`${BASE}/api/dashboard/login`, { method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ username, password }) });
-  if (!res.ok) throw new ApiError(res.status === 401 ? 'Invalid username or password' : 'Sign-in failed', res.status);
+  if (!res.ok) {
+    const message = res.status === 401 ? 'Invalid username or password'
+      : res.status === 403 ? 'The family dashboard is for family member accounts. Use the mobile app with a camera account.'
+      : 'Sign-in failed';
+    throw new ApiError(message, res.status);
+  }
   return res.json();
 }
 // Existing auth integration calls this with the signed-in user's backend token.

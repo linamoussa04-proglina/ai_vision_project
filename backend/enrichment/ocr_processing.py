@@ -10,6 +10,7 @@ from PIL import Image
 
 
 Point = tuple[float, float]
+MIN_OCR_CONFIDENCE = 0.65
 
 
 class OCRReader(Protocol):
@@ -59,10 +60,11 @@ class OCRProcessor:
         bgr = _reader_image(image)
         reader = self._get_reader()
         try:
-            return [
+            detections = [
                 _recognized_text(box, text, confidence)
                 for box, text, confidence in reader.readtext(bgr, detail=1)
             ]
+            return [result for result in detections if result.confidence >= MIN_OCR_CONFIDENCE and result.text.strip()]
         except Exception:
             raise OCRProcessingError("Could not recognize text in the image") from None
 
