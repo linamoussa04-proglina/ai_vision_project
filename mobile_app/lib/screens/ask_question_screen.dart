@@ -1,9 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import '../api/api_client.dart';
 import '../models/answer.dart';
-import '../models/question.dart';
 import '../services/answer_playback_service.dart';
 import '../services/audio_recorder_service.dart';
+import '../services/voice_question_audio.dart';
 
 class AskQuestionScreen extends StatefulWidget {
   final String sessionId;
@@ -17,68 +19,59 @@ class _AskQuestionScreenState extends State<AskQuestionScreen> {
   final _api = ApiClient.instance;
   final _recorder = AudioRecorderService();
   final _player = AnswerPlaybackService();
+  late final _voice = VoiceQuestionAudio(_recorder, _player);
   final _textCtrl = TextEditingController();
 
   bool _busy = false;
   bool _recording = false;
+  bool _disposed = false;
   Answer? _answer;
   String? _error;
 
   Future<void> _toggleRecord() async {
-    if (_recording) {
-      final path = await _recorder.stop();
-      setState(() => _recording = false);
-      if (path == null) {
-        setState(() => _error = 'No audio captured');
-        return;
-      }
-      await _sendAudio(path);
-    } else {
-      try {
-        await _player.stop();
-        if (!mounted) return;
-        await _recorder.start();
-        setState(() {
-          _recording = true;
-          _error = null;
-        });
-      } catch (e) {
-        setState(() => _error = e.toString());
-      }
-    }
-  }
-
-  Future<void> _sendAudio(String path) async {
+    if (_busy) return;
+    bool isCurrent() => mounted && !_disposed;
     setState(() {
       _busy = true;
       _error = null;
       _answer = null;
     });
     try {
-      final created =
-          await _api.uploadAudioQuestion(sessionId: widget.sessionId, language: 'auto', audioPath: path);
-      final q = Question.fromJson(created);
+      if (!_recording) {
+        if (await _voice.start(isCurrent: isCurrent) && isCurrent()) {
+          setState(() => _recording = true);
+        }
+        return;
+      }
+      final id = await _voice.submit(
+        isCurrent: isCurrent,
+        onRecordingStopped: () => setState(() => _recording = false),
+        upload: (path) => _api.uploadAudioQuestion(
+            sessionId: widget.sessionId, language: 'auto', audioPath: path),
+      );
+      if (id == null || !isCurrent()) return;
       // Poll
       for (var i = 0; i < 20; i++) {
         await Future.delayed(const Duration(milliseconds: 500));
-        final res = await _api.getQuestion(q.id);
-        final qStatus = (res['question'] as Map<String, dynamic>)['status'] as String;
+        if (!isCurrent()) return;
+        final res = await _api.getQuestion(id);
+        if (!isCurrent()) return;
+        final qStatus =
+            (res['question'] as Map<String, dynamic>)['status'] as String;
         if (qStatus == 'failed') {
-          throw StateError('The question could not be processed. Please try again.');
+          throw StateError(
+              'The question could not be processed. Please try again.');
         }
         if (qStatus == 'completed' || qStatus == 'insufficient_evidence') {
-          if (!mounted) return;
-          await _showAnswer(res);
+          _showAnswer(res);
           return;
         }
       }
       throw Exception('Timed out waiting for answer');
     } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _error = e.toString();
-        _busy = false;
-      });
+      if (isCurrent()) setState(() => _error = e.toString());
+    } finally {
+      if (isCurrent()) setState(() => _busy = false);
     }
   }
 
@@ -92,33 +85,28 @@ class _AskQuestionScreenState extends State<AskQuestionScreen> {
       _answer = null;
     });
     try {
-      await _player.stop();
       final res = await _api.askText(
         sessionId: widget.sessionId,
         text: text,
         language: 'auto',
       );
       if (!mounted) return;
-      await _showAnswer(res);
+      _showAnswer(res);
     } catch (e) {
       if (!mounted) return;
-      setState(() {
-        _error = e.toString();
-        _busy = false;
-      });
+      setState(() => _error = e.toString());
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
-  Future<void> _showAnswer(Map<String, dynamic> result) async {
+  void _showAnswer(Map<String, dynamic> result) {
     final answer = Answer.fromJson({
       ...result['answer'] as Map<String, dynamic>,
       'question': result['question'],
     });
-    setState(() {
-      _answer = answer;
-      _busy = false;
-    });
-    await _playAnswer(answer);
+    setState(() => _answer = answer);
+    unawaited(_playAnswer(answer));
   }
 
   Future<void> _playAnswer(Answer answer) async {
@@ -133,8 +121,9 @@ class _AskQuestionScreenState extends State<AskQuestionScreen> {
 
   @override
   void dispose() {
-    _recorder.dispose();
-    _player.dispose();
+    _disposed = true;
+    unawaited(_player.dispose());
+    unawaited(_voice.discard().whenComplete(_recorder.dispose));
     _textCtrl.dispose();
     super.dispose();
   }
@@ -165,7 +154,8 @@ class _AskQuestionScreenState extends State<AskQuestionScreen> {
                     if (_recording)
                       const Padding(
                         padding: EdgeInsets.only(top: 8),
-                        child: Text('Recording…', style: TextStyle(color: Colors.red)),
+                        child: Text('Recording…',
+                            style: TextStyle(color: Colors.red)),
                       ),
                     const SizedBox(height: 8),
                     const Text(
@@ -224,7 +214,8 @@ class _AskQuestionScreenState extends State<AskQuestionScreen> {
               const SizedBox(height: 16),
               _AnswerCard(
                 answer: _answer!,
-                onPlay: _busy || _recording ? null : () => _playAnswer(_answer!),
+                onPlay:
+                    _busy || _recording ? null : () => _playAnswer(_answer!),
               ),
             ],
           ],
@@ -300,7 +291,8 @@ class _AnswerCard extends StatelessWidget {
                                     width: 100,
                                     height: 75,
                                     color: Colors.black12,
-                                    child: const Icon(Icons.image_not_supported),
+                                    child:
+                                        const Icon(Icons.image_not_supported),
                                   ),
                                 )
                               : Container(

@@ -34,7 +34,10 @@ class AudioRecorderService {
     _path = null;
     if (result != null) {
       final f = File(result);
-      if (await f.exists()) return result;
+      if (await f.exists()) {
+        if (await f.length() > 0) return result;
+        await f.delete();
+      }
     }
     return null;
   }

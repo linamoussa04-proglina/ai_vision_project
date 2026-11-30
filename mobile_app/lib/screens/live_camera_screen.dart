@@ -9,7 +9,7 @@ import 'login_screen.dart';
 import '../services/audio_recorder_service.dart';
 import '../services/answer_playback_service.dart';
 import '../models/answer.dart';
-import 'dart:io';
+import '../services/voice_question_audio.dart';
 import 'family_sharing_screen.dart';
 
 class LiveCameraScreen extends StatefulWidget {
@@ -35,11 +35,14 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
   String _frames = 'Waiting for saved frames';
   final _recorder = AudioRecorderService();
   final _player = AnswerPlaybackService();
+  late final _voice = VoiceQuestionAudio(_recorder, _player);
   bool _recording = false;
   bool _voiceBusy = false;
   String _voiceStatus = '';
   Answer? _answer;
   Timer? _recordLimit;
+  int _announcementEpoch = 0;
+  bool _stopConfirmed = false;
 
   Future<void> _begin() async {
     if (_starting || _live || _session != null) return;
@@ -57,16 +60,11 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
     if (_voiceBusy) return;
     final session = _session;
     if (session == null || _closing) return;
+    bool isCurrent() => mounted && !_closing && identical(_session, session);
     setState(() => _voiceBusy = true);
-    String? path;
     try {
       if (!_recording) {
-        await _player.stop();
-        await _recorder.start();
-        if (_closing || !mounted) {
-          await _recorder.stop();
-          return;
-        }
+        if (!await _voice.start(isCurrent: isCurrent) || !isCurrent()) return;
         setState(() {
           _recording = true;
           _voiceStatus = 'Listening. Tap microphone again to submit.';
@@ -77,24 +75,22 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
         return;
       }
       _recordLimit?.cancel();
-      path = await _recorder.stop();
-      if (mounted) {
-        setState(() {
+      final id = await _voice.submit(
+        isCurrent: isCurrent,
+        onRecordingStopped: () => setState(() {
           _recording = false;
-          _voiceStatus = 'Processing your question';
-        });
-      }
-      if (path == null) {
-        throw StateError('No audio captured. Please try again.');
-      }
-      final created = await _api.uploadAudioQuestion(
-          sessionId: session.id, language: 'auto', audioPath: path);
-      final id = created['id'] ?? created['question_id'];
+          _voiceStatus = 'Sending your question';
+        }),
+        upload: (path) => _api.uploadAudioQuestion(
+            sessionId: session.id, language: 'auto', audioPath: path),
+      );
+      if (id == null || !isCurrent()) return;
+      setState(() => _voiceStatus = 'Processing your question');
       final wait = Stopwatch()..start();
       while (wait.elapsed < const Duration(seconds: 45)) {
-        if (!mounted || _closing || _session?.id != session.id) return;
-        final result = await _api.getQuestion(id as String);
-        if (!mounted || _closing || _session?.id != session.id) return;
+        if (!isCurrent()) return;
+        final result = await _api.getQuestion(id);
+        if (!isCurrent()) return;
         final question = result['question'] as Map<String, dynamic>;
         final status = question['status'];
         if (status == 'failed') {
@@ -110,25 +106,20 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
             _answer = answer;
             _voiceStatus = 'Response ready. ${answer.answerText}';
           });
-          await _playAnswer(answer);
+          unawaited(_playAnswer(answer));
           return;
         }
         await Future<void>.delayed(const Duration(milliseconds: 500));
       }
       throw StateError('The response is taking too long. Please try again.');
     } catch (e) {
-      if (mounted && !_closing) {
+      if (isCurrent()) {
         setState(() => _voiceStatus = e is ApiException && e.statusCode == 404
             ? 'Voice question service is unavailable on this server.'
             : 'Question error: $e');
       }
     } finally {
-      if (path != null) {
-        try {
-          await File(path).delete();
-        } catch (_) {}
-      }
-      if (mounted) setState(() => _voiceBusy = false);
+      if (isCurrent()) setState(() => _voiceBusy = false);
     }
   }
 
@@ -206,10 +197,18 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
       }
       // Spoken questions use HTTPS uploads; do not publish microphone audio.
       await participant.setMicrophoneEnabled(false);
-      await participant.setCameraEnabled(true);
+      final publication = await participant.setCameraEnabled(true);
       if (_closing) return;
       _live = true;
       _onRoomUpdate();
+      if (publication != null) {
+        unawaited(_player.announce('Session started',
+            isCurrent: () =>
+                mounted &&
+                !_closing &&
+                identical(_room, room) &&
+                room.connectionState == lk.ConnectionState.connected));
+      }
       _poll =
           Timer.periodic(const Duration(seconds: 3), (_) => _refreshStatus());
       unawaited(_refreshStatus());
@@ -281,7 +280,17 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
     }
   }
 
-  Future<bool> _stop() {
+  Future<void> _stopFromButton() async {
+    if (_stopping != null) return;
+    final announce = !_starting && _session != null && !AppConfig.useMock;
+    final epoch = _announcementEpoch;
+    if (await _stop(preserveSpeech: announce) && announce && _stopConfirmed) {
+      unawaited(_player.announce('Session ended',
+          isCurrent: () => mounted && _closing && _announcementEpoch == epoch));
+    }
+  }
+
+  Future<bool> _stop({bool preserveSpeech = false}) {
     if (_closing && _stopping == null && _session != null) {
       _error = null;
     }
@@ -290,13 +299,14 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
       if (mounted) setState(() {});
     });
     _poll?.cancel();
-    return _stopping ??= _cleanup();
+    return _stopping ??= _cleanup(preserveSpeech: preserveSpeech);
   }
 
-  Future<bool> _cleanup() async {
+  Future<bool> _cleanup({required bool preserveSpeech}) async {
     await _startup;
     _recordLimit?.cancel();
     _recording = false;
+    _voiceBusy = false;
     _voiceStatus = '';
     final room = _room;
     _room = null;
@@ -304,17 +314,8 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
     final failures = <String>[];
     // Attempt each cleanup even when another fails.
     for (final action in <Future<void> Function()>[
-      () async {
-        final path = await _recorder.stop();
-        if (path != null) {
-          try {
-            await File(path).delete();
-          } catch (_) {}
-        }
-      },
-      () async {
-        await _player.stop();
-      },
+      _voice.discard,
+      if (!preserveSpeech) _player.stop,
       () async {
         if (room?.connectionState == lk.ConnectionState.connected) {
           await room?.localParticipant?.setCameraEnabled(false);
@@ -343,20 +344,28 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
     final session = _session;
     if (session != null) {
       try {
-        await _api.stopSession(session.id);
+        final stopped = await _api.stopSession(session.id);
+        if (stopped['status'] != 'stopped') {
+          throw StateError(
+              'The server did not confirm that the session stopped.');
+        }
         _session = null;
       } catch (e) {
         if (e is ApiException && e.statusCode == 401) {
-          failures.add('Session expired. Sign in again using Settings and account, then Sign out.');
+          failures.add(
+              'Session expired. Sign in again using Settings and account, then Sign out.');
         } else if (e is ApiException && e.statusCode == 503) {
-          failures.add('The server could not finish disconnecting LiveKit. Retry Stop.');
+          failures.add(
+              'The server could not finish disconnecting LiveKit. Retry Stop.');
         } else {
-          failures.add('Could not confirm the session stop. Check your connection and retry Stop.');
+          failures.add(
+              'Could not confirm the session stop. Check your connection and retry Stop.');
         }
       }
     }
     _live = false;
     _video = null;
+    _stopConfirmed = session != null && _session == null && failures.isEmpty;
     if (failures.isNotEmpty) _error = failures.join(' ');
     if (mounted) setState(() {});
     if (_session != null) _stopping = null;
@@ -381,6 +390,8 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
+      _announcementEpoch++;
+      unawaited(_player.stop());
       unawaited(_stop());
     }
   }
@@ -389,6 +400,7 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _recordLimit?.cancel();
+    unawaited(_player.stop());
     unawaited(_stop().whenComplete(() async {
       await _recorder.dispose();
       await _player.dispose();
@@ -446,7 +458,7 @@ class _LiveCameraScreenState extends State<LiveCameraScreen>
             child: ListView(padding: const EdgeInsets.all(24), children: [
           FilledButton.icon(
             onPressed: (_starting || _session != null || _live
-                ? () => unawaited(_stop())
+                ? () => unawaited(_stopFromButton())
                 : () => unawaited(_begin())),
             icon: Icon(_session != null || _live
                 ? Icons.stop_circle_outlined
