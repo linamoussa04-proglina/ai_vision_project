@@ -11,6 +11,7 @@ from typing import Protocol
 from numpy import ndarray
 
 from backend.capture.frame_selection import FrameSelector
+from backend.capture.session_telemetry import ReceiverTelemetry
 from backend.frames.image_preprocessing import LowLightCorrection
 
 
@@ -86,6 +87,7 @@ async def receive_frames(
     low_light: LowLightCorrection | None = None,
     encode_rescued_jpeg: Callable[[ndarray, ndarray], bytes] | None = None,
     refresh_interval: float | None = None,
+    telemetry: ReceiverTelemetry | None = None,
 ) -> None:
     """Receive until stopped, inactive, or disconnected.
 
@@ -104,6 +106,8 @@ async def receive_frames(
         async with connect_room() as room:
             if room.name != expected_room:
                 raise ValueError("Connected room does not match the camera session")
+            if telemetry is not None:
+                telemetry.set_state("waiting", False)
             async for track in _published_tracks(room):
                 if stop.is_set() or not await session_is_active():
                     return
@@ -113,6 +117,8 @@ async def receive_frames(
                     or track.source != "camera"
                 ):
                     continue
+                if telemetry is not None:
+                    telemetry.set_state("waiting")
                 async with open_stream(track) as frames:
                     async for frame in frames:
                         if stop.is_set():
@@ -121,6 +127,8 @@ async def receive_frames(
                         if now - last_sample < 1.0:
                             continue
                         last_sample = now
+                        if telemetry is not None:
+                            telemetry.received()
                         if first_sample is None:
                             first_sample = now
                         if not await session_is_active() or stop.is_set():
@@ -130,6 +138,8 @@ async def receive_frames(
                             try:
                                 pixels = frame.rgb_pixels
                             except ValueError:
+                                if telemetry is not None:
+                                    telemetry.rejected("invalid_image")
                                 continue
                         rescued = None
                         if selector is not None:
@@ -144,6 +154,8 @@ async def receive_frames(
                                 if decision.reason == "blurry" and refresh:
                                     decision = selector.select(candidate, refresh=True, allow_soft_refresh=True)
                             if not decision.keep:
+                                if telemetry is not None:
+                                    telemetry.rejected(decision.reason)
                                 if (
                                     refresh and now - max(first_sample, last_saved) >= 10
                                     and now - last_quality_warning >= 15
@@ -159,6 +171,8 @@ async def receive_frames(
                         captured_at = datetime.now(timezone.utc)
                         if encode_redacted_jpeg is not None:
                             if pixels is None:
+                                if telemetry is not None:
+                                    telemetry.rejected("invalid_image")
                                 continue
                             try:
                                 if rescued is not None and encode_rescued_jpeg is not None:
@@ -166,6 +180,8 @@ async def receive_frames(
                                 else:
                                     jpeg_bytes = await asyncio.to_thread(encode_redacted_jpeg, pixels)
                             except Exception:
+                                if telemetry is not None:
+                                    telemetry.rejected("redaction_failed")
                                 if not redaction_failed:
                                     logger.warning("Skipping saved frames because face redaction failed")
                                 redaction_failed = True
@@ -183,6 +199,8 @@ async def receive_frames(
                             height=frame.height,
                         ))
                         last_saved = now
+                if telemetry is not None:
+                    telemetry.set_state("disconnected", False)
 
     if stop.is_set():
         return

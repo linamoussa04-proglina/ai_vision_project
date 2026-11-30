@@ -6,8 +6,7 @@ export async function fetchSessionStatus(sessionId: string): Promise<Session> {
     const s = getMock.activeSession('user_demo_01');
     return s!;
   }
-  // Note: You might need to add this route to the backend if the dashboard needs real-time status polling
-  return api.get<Session>(`/api/sessions/${sessionId}/status`); 
+  return api.get<Session>(`/api/sessions/${sessionId}/status`);
 }
 
 export async function fetchFrames(sessionId: string): Promise<Frame[]> {

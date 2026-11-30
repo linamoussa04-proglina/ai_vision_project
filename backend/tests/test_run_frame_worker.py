@@ -3,20 +3,26 @@ import os
 import signal
 import sys
 import unittest
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import jwt
 from livekit import rtc
 from PIL import Image
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
+from backend.capture.frame_selection import FrameDecision, FrameSelector
+from backend.capture.session_telemetry import SessionTelemetry
 from backend.enrichment.frame_processing_scheduler import FrameProcessingEvent, FrameProcessingScheduler
 from backend.run_frame_worker import ConfigurationError, _serve, load_settings, main, run_frame_service
 from backend.tests.test_livekit_frame_adapter import MockRoom
@@ -24,6 +30,7 @@ from backend.tests.test_livekit_frame_adapter import MockRoom
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch.dict(os.environ, {"DATABASE_URL": "sqlite://"}):
     from backend.frames.frame_cleanup import cleanup_expired_frames
+    from backend.frames.frame_storage import save_raw_frame
     from models import CameraSession, Frame, User
 
 
@@ -50,6 +57,13 @@ class FrameServiceConfigurationTests(unittest.TestCase):
         self.directory = Path(self.enterContext(TemporaryDirectory()))
         self.environ = _test_environment(self.directory)
         Path(self.environ["FRAME_STORAGE_ROOT"]).mkdir()
+        self.cli_environ = self.environ | {
+            "FRAME_MIN_SHARPNESS": "100",
+            "FRAME_DUPLICATE_THRESHOLD": "0.95",
+            "FRAME_OCR_ENABLED": "false",
+            "FRAME_YOLO_ENABLED": "false",
+            "FRAME_OCR_PREPROCESSING": "off",
+        }
 
     def test_valid_configuration_is_accepted_without_credentials_in_repr(self):
         settings = load_settings(self.environ)
@@ -167,7 +181,7 @@ class FrameServiceConfigurationTests(unittest.TestCase):
             order.append("scheduler")
 
         with (
-            patch.dict(os.environ, self.environ),
+            patch.dict(os.environ, self.cli_environ),
             patch.dict(sys.modules, {"database": database}),
             patch("backend.capture.frame_supervisor.supervise_sessions", side_effect=supervisor),
             patch("backend.frames.frame_cleanup_scheduler.schedule_frame_cleanup", side_effect=scheduler),
@@ -186,7 +200,7 @@ class FrameServiceConfigurationTests(unittest.TestCase):
     def test_entry_point_uses_validated_settings_and_disposes_engine(self):
         database = SimpleNamespace(SessionLocal=Mock(), engine=Mock())
         with (
-            patch.dict(os.environ, self.environ),
+            patch.dict(os.environ, self.cli_environ),
             patch.dict(sys.modules, {"database": database}),
             patch("backend.run_frame_worker._serve", new_callable=AsyncMock) as serve,
         ):
@@ -197,7 +211,7 @@ class FrameServiceConfigurationTests(unittest.TestCase):
     def test_entry_point_hides_runtime_error_details(self):
         database = SimpleNamespace(SessionLocal=Mock(), engine=Mock())
         with (
-            patch.dict(os.environ, self.environ),
+            patch.dict(os.environ, self.cli_environ),
             patch.dict(sys.modules, {"database": database}),
             patch("backend.run_frame_worker._serve", side_effect=RuntimeError(self.environ["LIVEKIT_API_SECRET"])),
             self.assertLogs("backend.run_frame_worker", level="ERROR") as logged,
@@ -245,6 +259,161 @@ class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         publication.set_subscribed = Mock(side_effect=subscribe)
         participant.track_publications[publication.sid] = publication
         self.room.remote_participants[participant.identity] = participant
+        self.participant = participant
+        self.publication = publication
+
+    @asynccontextmanager
+    async def status_api(self, *, settings=None, clock=monotonic):
+        settings = settings or self.settings
+        with patch.dict(os.environ, {"DATABASE_URL": "sqlite://", "JWT_SECRET_KEY": "test-key-" * 4}):
+            api = import_module("main")
+        telemetry = SessionTelemetry(settings.max_session_duration, clock=clock)
+
+        def get_db():
+            with self.sessions() as db:
+                yield db
+
+        with (
+            patch.object(api.database, "SessionLocal", self.sessions, create=True),
+            patch.object(api, "load_settings", return_value=settings),
+            patch.object(api, "SessionTelemetry", return_value=telemetry),
+            patch.object(api, "FRAME_STORAGE_ROOT", self.settings.storage_root),
+            patch.dict(api.app.dependency_overrides, {
+                api.get_db: get_db, api.auth.get_current_user: lambda: "camera-owner",
+            }),
+        ):
+            async with api.app.router.lifespan_context(api.app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=api.app), base_url="http://test",
+                ) as client:
+                    yield client
+
+    async def session_status(self, client, state=None, **fields):
+        async def poll():
+            while True:
+                response = await client.get("/api/sessions/session/status")
+                self.assertEqual(response.status_code, 200)
+                payload = response.json()
+                if (state is None or payload["receiver_state"] == state) and all(
+                    payload[name] == value for name, value in fields.items()
+                ):
+                    return payload
+                await asyncio.sleep(0.01)
+        return await asyncio.wait_for(poll(), 4)
+
+    async def test_session_status_follows_camera_arrival_save_staleness_and_disconnect(self):
+        self.room.remote_participants.clear()
+        samples = asyncio.Queue()
+        start_save = asyncio.Event()
+        finish_save = asyncio.Event()
+        stream = self.stream_factory.return_value
+        stream.aclose = AsyncMock()
+
+        async def stream_frames():
+            while True:
+                yield await samples.get()
+
+        stream.__aiter__.side_effect = stream_frames
+        frames = SimpleNamespace(frame=rtc.VideoFrame(
+            8, 6, rtc.VideoBufferType.RGB24, (b"\x00" * 3 + b"\xff" * 3) * 24,
+        ))
+
+        async def deferred_save(**kwargs):
+            start_save.set()
+            await finish_save.wait()
+            return await save_raw_frame(**kwargs)
+
+        clock = Mock(return_value=100.0)
+        with (
+            patch("backend.capture.frame_worker.monotonic", side_effect=[0.0, 1.0]),
+            patch("backend.frames.image_preprocessing.LowLightCorrection.apply", side_effect=lambda pixels: pixels),
+            patch.object(FrameSelector, "select", side_effect=[
+                FrameDecision(False, 0, None, "blurry"),
+                FrameDecision(False, 0, None, "blurry"),
+                FrameDecision(True, 100, None, "accepted"),
+            ]),
+            patch("backend.capture.frame_worker.save_raw_frame", side_effect=deferred_save),
+        ):
+            async with self.status_api(clock=clock) as client:
+                try:
+                    waiting = await self.session_status(client, "waiting", streaming_active=False)
+                    self.assertIs(waiting["streaming_active"], False)
+                    self.assertEqual(waiting["saved_frame_count"], 0)
+                    self.assertEqual((await client.get("/health")).json(), {"status": "ok"})
+
+                    self.room.remote_participants[self.participant.identity] = self.participant
+                    self.room.emit("track_published", self.publication, self.participant)
+                    samples.put_nowait(frames)
+                    receiving = await self.session_status(client, "receiving", last_frame_rejection="blurry")
+                    self.assertIs(receiving["streaming_active"], True)
+                    self.assertIsNotNone(receiving["last_received_at"])
+                    self.assertEqual(receiving["last_frame_rejection"], "blurry")
+                    self.assertEqual(receiving["saved_frame_count"], 0)
+                    self.assertIsNone(receiving["last_frame_at"])
+
+                    samples.put_nowait(frames)
+                    await asyncio.wait_for(start_save.wait(), 4)
+                    self.assertEqual((await self.session_status(client))["saved_frame_count"], 0)
+                    finish_save.set()
+                    saved = await self.session_status(client, saved_frame_count=1, last_frame_rejection=None)
+                    row = self.assert_saved_frame()
+                    self.assertEqual(saved["saved_frame_count"], 1)
+                    self.assertEqual(saved["last_frame_at"], row.captured_at.replace(tzinfo=timezone.utc).isoformat())
+                    self.assertIsNone(saved["last_frame_rejection"])
+
+                    clock.return_value = 110.0
+                    stale = await self.session_status(client)
+                    self.assertIsNone(stale["streaming_active"])
+                    self.assertEqual(stale["receiver_state"], "unavailable")
+                    self.assertEqual(stale["last_received_at"], saved["last_received_at"])
+                    self.assertEqual(stale["saved_frame_count"], 1)
+
+                    self.participant.track_publications.clear()
+                    self.room.emit("track_unpublished", self.publication, self.participant)
+                    disconnected = await self.session_status(client, "disconnected")
+                    self.assertIs(disconnected["streaming_active"], False)
+                    self.assertEqual(disconnected["saved_frame_count"], 1)
+
+                    with self.sessions.begin() as db:
+                        db.get(CameraSession, "session").status = "stopped"
+                    stopped = await self.session_status(client)
+                    self.assertEqual(stopped["status"], "stopped")
+                    self.assertEqual(stopped["receiver_state"], "stopped")
+                    self.assertIs(stopped["streaming_active"], False)
+                    self.assertEqual(stopped["saved_frame_count"], 1)
+                    await asyncio.wait_for(self.disconnected.wait(), 4)
+                finally:
+                    finish_save.set()
+
+    async def wait_for_room(self):
+        async def poll():
+            while not self.room.connect.await_count:
+                await asyncio.sleep(0.01)
+        await asyncio.wait_for(poll(), 4)
+
+    async def test_session_status_shows_sanitized_receiver_error_while_process_is_healthy(self):
+        self.room.remote_participants.clear()
+        self.room.connect.side_effect = [RuntimeError("private connection detail"), None]
+        async with self.status_api(settings=replace(self.settings, poll_interval=0.5)) as client:
+            payload = await self.session_status(client, "error")
+            self.assertIsNone(payload["streaming_active"])
+            self.assertEqual(payload["saved_frame_count"], 0)
+            self.assertNotIn("private connection detail", str(payload))
+            self.assertEqual((await client.get("/health")).json(), {"status": "ok"})
+            retry = await self.session_status(client, "waiting", streaming_active=False)
+            self.assertIsNone(retry["last_received_at"])
+
+    async def test_session_expiry_stops_capture_but_leaves_database_session_active(self):
+        self.room.remote_participants.clear()
+        async with self.status_api() as client:
+            await self.wait_for_room()
+            with self.sessions.begin() as db:
+                db.get(CameraSession, "session").started_at = datetime.now(timezone.utc) - timedelta(hours=1)
+            expired = await self.session_status(client)
+            self.assertEqual(expired["status"], "active")
+            self.assertEqual(expired["receiver_state"], "expired")
+            self.assertIsNone(expired["streaming_active"])
+            await asyncio.wait_for(self.disconnected.wait(), 4)
 
     def mock_stream(self, *, send_frame):
         waiting = asyncio.Event()
@@ -318,6 +487,17 @@ class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 )
         factory.assert_not_called()
         sessions.assert_not_called()
+        self.room.connect.assert_not_awaited()
+
+    async def test_invalid_face_model_prevents_readiness(self):
+        ready = asyncio.Event()
+        with (
+            patch("backend.capture.face_redaction.FaceRedactor.create_detector", side_effect=OSError("private path")),
+            self.assertRaisesRegex(ConfigurationError, "could not load the bundled YuNet model") as raised,
+        ):
+            await self.run_service(ready=ready)
+        self.assertFalse(ready.is_set())
+        self.assertNotIn("private path", str(raised.exception))
         self.room.connect.assert_not_awaited()
 
     async def test_active_session_signs_token_and_saves_jpeg_and_database_row(self):
@@ -603,9 +783,11 @@ class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         scheduler.shutdown.side_effect = lambda: calls.append("shutdown")
         factory = Mock(return_value=scheduler)
         capturing = asyncio.Event()
+        ready = asyncio.Event()
         sessions = []
 
         async def capture(*, session_id, processing_scheduler, **_):
+            self.assertTrue(ready.is_set())
             self.assertIs(processing_scheduler, scheduler)
             self.assertEqual(calls[0], "start")
             sessions.append(session_id)
@@ -632,7 +814,7 @@ class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
             patch("backend.capture.worker_tokens.create_receiver_token", return_value="test-token") as token,
             patch("backend.capture.frame_worker.run_camera_session", side_effect=capture),
         ):
-            service = asyncio.create_task(self.run_service(scheduler_factory=factory))
+            service = asyncio.create_task(self.run_service(scheduler_factory=factory, ready=ready))
             try:
                 await asyncio.wait_for(capturing.wait(), 5)
             finally:
@@ -674,6 +856,7 @@ class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(phase=phase):
                 self.stop.clear()
                 startup_error = RuntimeError(phase)
+                ready = asyncio.Event()
                 scheduler = Mock(spec_set=FrameProcessingScheduler)
                 scheduler.start.side_effect = startup_error
                 scheduler.shutdown.side_effect = RuntimeError("cleanup failed")
@@ -685,8 +868,9 @@ class FrameServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     patch("backend.frames.frame_cleanup_scheduler.schedule_frame_cleanup") as cleanup,
                     self.assertRaises(RuntimeError) as raised,
                 ):
-                    await self.run_service(scheduler_factory=factory)
+                    await self.run_service(scheduler_factory=factory, ready=ready)
                 self.assertIs(raised.exception, startup_error)
+                self.assertFalse(ready.is_set())
                 self.assertTrue(self.stop.is_set())
                 supervisor.assert_not_called()
                 cleanup.assert_not_called()

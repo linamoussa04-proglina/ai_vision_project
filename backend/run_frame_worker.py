@@ -1,4 +1,4 @@
-"""Standalone frame-processing service. Run with python -m backend.run_frame_worker."""
+"""Camera frame service shared by the API and the standalone maintenance command."""
 
 import asyncio
 import logging
@@ -23,6 +23,7 @@ from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session
 
 from backend.capture.frame_selection import DEFAULT_DUPLICATE_THRESHOLD, DEFAULT_MIN_SHARPNESS, require_opencv
+from backend.capture.session_telemetry import SessionTelemetry
 
 
 logger = logging.getLogger(__name__)
@@ -297,15 +298,22 @@ async def run_frame_service(
     session_factory: Callable[[], Session],
     stop: asyncio.Event,
     scheduler_factory: _SchedulerFactory | None = None,
+    ready: asyncio.Event | None = None,
+    telemetry: SessionTelemetry | None = None,
 ) -> None:
     """Run capture and retention, optionally with a service-owned processing scheduler.
 
     The factory must wire stop_requested into the scheduler's admission check.
+    The optional ready event signals successful initialization before capture.
     """
     from backend.frames.frame_cleanup_scheduler import schedule_frame_cleanup
+    from backend.capture.face_redaction import FaceRedactor
     from backend.capture.frame_supervisor import supervise_sessions
     from backend.capture.frame_worker import run_camera_session
-    from backend.capture.livekit_frame_adapter import LiveKitFrameAdapter
+    try:
+        from backend.capture.livekit_frame_adapter import LiveKitFrameAdapter
+    except (ImportError, OSError):
+        raise ConfigurationError("LiveKit RTC could not be loaded for camera capture") from None
     from backend.capture.worker_tokens import MAX_RECEIVER_TOKEN_TTL, create_receiver_token
 
     if not timedelta(seconds=1) <= settings.token_ttl <= MAX_RECEIVER_TOKEN_TTL:
@@ -314,6 +322,11 @@ async def run_frame_service(
         require_opencv()
     except ImportError:
         raise ConfigurationError("OpenCV (cv2) could not be loaded for frame selection") from None
+    try:
+        # Load the bundled model before reporting readiness. Receivers use their own detectors.
+        FaceRedactor.create_detector()
+    except Exception:
+        raise ConfigurationError("OpenCV could not load the bundled YuNet model for face redaction") from None
 
     service_stop = stop
     processing_scheduler = None
@@ -321,27 +334,36 @@ async def run_frame_service(
     async def worker(*, session_id: str, stop: asyncio.Event) -> None:
         if service_stop.is_set() or stop.is_set():
             return
-        token = await asyncio.to_thread(
-            create_receiver_token,
-            session_id=session_id,
-            session_factory=session_factory,
-            api_key=settings.livekit_api_key,
-            api_secret=settings.livekit_api_secret,
-            ttl=settings.token_ttl,
-        )
-        if service_stop.is_set() or stop.is_set():
-            return
-        await run_camera_session(
-            session_id=session_id,
-            session_factory=session_factory,
-            adapter=LiveKitFrameAdapter(url=settings.livekit_url, token=token),
-            storage_root=settings.storage_root,
-            retention=settings.retention,
-            stop=stop,
-            minimum_sharpness=settings.minimum_sharpness,
-            duplicate_threshold=settings.duplicate_threshold,
-            processing_scheduler=processing_scheduler,
-        )
+        receiver = telemetry.begin(session_id) if telemetry is not None else None
+        try:
+            token = await asyncio.to_thread(
+                create_receiver_token,
+                session_id=session_id,
+                session_factory=session_factory,
+                api_key=settings.livekit_api_key,
+                api_secret=settings.livekit_api_secret,
+                ttl=settings.token_ttl,
+            )
+            if not service_stop.is_set() and not stop.is_set():
+                await run_camera_session(
+                    session_id=session_id,
+                    session_factory=session_factory,
+                    adapter=LiveKitFrameAdapter(url=settings.livekit_url, token=token),
+                    storage_root=settings.storage_root,
+                    retention=settings.retention,
+                    stop=stop,
+                    minimum_sharpness=settings.minimum_sharpness,
+                    duplicate_threshold=settings.duplicate_threshold,
+                    processing_scheduler=processing_scheduler,
+                    telemetry=receiver,
+                )
+        except (Exception, asyncio.CancelledError):
+            if receiver is not None:
+                receiver.set_state("stopped" if stop.is_set() or service_stop.is_set() else "error")
+            raise
+        else:
+            if receiver is not None:
+                receiver.set_state("stopped" if stop.is_set() or service_stop.is_set() else "disconnected")
 
     def clock() -> datetime:
         return datetime.now(timezone.utc)
@@ -369,6 +391,8 @@ async def run_frame_service(
             if factory is not None:
                 processing_scheduler = factory(stop_requested=stop.is_set)
                 processing_scheduler.start()
+            if ready is not None:
+                ready.set()
             await asyncio.gather(
                 run_task("Frame supervisor", supervise_sessions(
                     session_factory=session_factory,
@@ -377,6 +401,7 @@ async def run_frame_service(
                     max_session_duration=settings.max_session_duration,
                     clock=clock,
                     stop=stop,
+                    telemetry=telemetry,
                 )),
                 run_task("Frame cleanup scheduler", schedule_frame_cleanup(
                     session_factory=session_factory,

@@ -18,8 +18,12 @@ _MAX_DETECTION_EDGE = 640
 class FaceRedactor:
     @cached_property
     def _detector(self):
-        cv2 = require_opencv()
         # Each receiver owns its detector because setInputSize mutates it.
+        return self.create_detector()
+
+    @staticmethod
+    def create_detector():
+        cv2 = require_opencv()
         return cv2.FaceDetectorYN.create(str(_MODEL), "", (320, 320), 0.55)
 
     def _face_regions(self, pixels: np.ndarray):
