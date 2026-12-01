@@ -170,10 +170,10 @@ Use HTTPS for deployed builds and a backend URL reachable from physical phones.
 The Android emulator's `10.0.2.2` address maps to the host. Explicit mock mode is
 available for previews, but registration never pretends to create a mock account.
 
-Create camera and family accounts in the mobile app. Family account setup asks
-for the camera username and sends a pairing request. The camera user opens
-Settings and account > Family sharing to approve or revoke it. Family members
-use the same credentials to sign in to the dashboard.
+Create camera and family accounts in the mobile app. Family members sign in to
+the React dashboard and use **Family sharing → Request access** with the camera
+username. The camera owner opens **Settings and account → Family sharing** in
+the mobile app to review, approve, or revoke the request.
 
 The app automatically starts the camera on entry when permission is already
 granted. Otherwise use Start Live Session. Stop and microphone are on that screen.

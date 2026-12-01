@@ -9,7 +9,9 @@ npm.cmd install
 npm.cmd run dev -- --host localhost --port 5173
 ```
 
-Sign in with a family account. The camera user must approve sharing before the
+Sign in with a family account. In **Family sharing**, enter the camera username,
+select **Request access**, and check the status in the same panel. The camera
+owner approves or revokes access in the Flutter app. Approval is required before the
 dashboard can open the LiveKit stream, request private saved frames, or read the
 camera owner's saved questions and answers for a session. Keep LiveKit server
 credentials and the Gemini key on the backend.
