@@ -8,7 +8,7 @@ class SessionHistoryScreen extends StatelessWidget {
     return Scaffold(
       appBar: AppBar(title: const Text('Session history')),
       body: const Center(
-        child: Text('Wire to GET /api/sessions/{id}/questions once available.\nMock data pending.'),
+        child: Text('Question history is unavailable on this screen.'),
       ),
     );
   }

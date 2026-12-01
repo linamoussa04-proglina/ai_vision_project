@@ -1,32 +1,19 @@
-# React + TypeScript + Vite
+# AI Vision Assistant family dashboard
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+Start the [backend](../README.md#backend-setup), then run from `web_dashboard/`.
 
-Currently, two official plugins are available:
-
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
-
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `oxlint-tsgolint` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+```powershell
+$env:VITE_USE_MOCK = 'false'
+$env:VITE_API_BASE_URL = 'http://localhost:8000'
+npm.cmd install
+npm.cmd run dev -- --host localhost --port 5173
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+Sign in with a family account. The camera user must approve sharing before the
+dashboard can open the LiveKit stream, request private saved frames, or read the
+camera owner's saved questions and answers for a session. Keep LiveKit server
+credentials and the Gemini key on the backend.
+See the [consent demo](../shared/family-view-demo.md) and [API contract](../shared/api-contracts.md).
+
+Set `VITE_USE_MOCK=true` for a preview with sample data. Run `npm.cmd run build`
+to type-check and build the dashboard.

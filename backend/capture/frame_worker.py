@@ -17,6 +17,7 @@ from backend.enrichment.frame_processing_scheduler import FrameProcessingSchedul
 from backend.capture.frame_receiver import receive_frames
 from backend.capture.frame_selection import DEFAULT_DUPLICATE_THRESHOLD, DEFAULT_MIN_SHARPNESS, FrameSelector
 from backend.capture.livekit_frame_adapter import LiveKitFrameAdapter
+from backend.capture.session_telemetry import ReceiverTelemetry
 from backend.frames.image_preprocessing import LowLightCorrection
 
 
@@ -36,6 +37,7 @@ async def run_camera_session(
     minimum_sharpness: float = DEFAULT_MIN_SHARPNESS,
     duplicate_threshold: float = DEFAULT_DUPLICATE_THRESHOLD,
     processing_scheduler: FrameProcessingScheduler | None = None,
+    telemetry: ReceiverTelemetry | None = None,
 ) -> None:
     """Run one session with a room-scoped adapter and optional caller-owned scheduler."""
     if stop.is_set():
@@ -77,6 +79,8 @@ async def run_camera_session(
             storage_root=storage_root,
             retention=retention,
         )
+        if telemetry is not None:
+            telemetry.saved()
         if processing_scheduler is not None:
             processing_scheduler.offer(saved.id)
         return saved
@@ -97,4 +101,5 @@ async def run_camera_session(
         encode_rescued_jpeg=redactor.encode_rescued_jpeg,
         low_light=_CAPTURE_LOW_LIGHT,
         refresh_interval=_FRAME_REFRESH_SECONDS,
+        telemetry=telemetry,
     )

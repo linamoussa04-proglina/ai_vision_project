@@ -13,11 +13,4 @@ class AppConfig {
     'USE_MOCK',
     defaultValue: false,
   );
-
-  // Supported languages (per guide: at least 2 of en/fr/ar)
-  static const List<Map<String, String>> languages = [
-    {'code': 'en', 'label': 'English'},
-    {'code': 'fr', 'label': 'Français'},
-    {'code': 'ar', 'label': 'العربية'},
-  ];
 }

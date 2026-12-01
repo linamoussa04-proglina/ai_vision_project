@@ -6,7 +6,8 @@ Gemini transcribes the uploaded M4A, the backend resolves the answer language,
 and Member 2's authorized search and private evidence reader supply recent
 JPEGs. Gemini 3.5 Flash-Lite receives the question and up to three JPEGs
 (5,000,000 bytes total). The API saves the transcript, language, answer, and
-terminal status. Text questions use the same evidence path without transcription.
+terminal status. Both text routes use the same evidence path without
+transcription. `POST /api/ask-text` saves the result for history.
 
 ## Local setup
 
@@ -14,9 +15,10 @@ Follow the [project setup](../README.md#backend-setup). Set `DATABASE_URL`,
 `JWT_SECRET_KEY`, and `GEMINI_API_KEY` in `backend/.env` or the process
 environment. The standalone desktop demos also accept the existing
 `backend/ai_assistant/.env`; the API checks that location after
-`backend/.env`. Share only the empty environment templates. Set an absolute
-`FRAME_STORAGE_ROOT` when running with the camera worker. Only camera
-ingestion needs LiveKit settings.
+`backend/.env`. Share only the empty environment templates. API startup also
+requires LiveKit credentials, an absolute `FRAME_STORAGE_ROOT`, and the other
+settings for its [camera worker](../README.md#camera-worker). Run one Uvicorn
+worker and one API replica.
 
 Run from the repository root in PowerShell:
 
@@ -24,7 +26,7 @@ Run from the repository root in PowerShell:
 \.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
 Push-Location backend
 ..\.venv\Scripts\python.exe migrate.py
-..\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000
+..\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1
 Pop-Location
 ```
 
@@ -71,9 +73,10 @@ directory. `Voice_Image_Assistant.py` uses the microphone, Gemini, the local
   and the question to the visual model. Gemini receives the recording separately
   for transcription. The backend stores the transcript and answer in the
   configured database. Multipart audio may spool temporarily while uploading.
-- English and French are supported. `auto` detects French from the typed
-  question or transcript and defaults to English for other or ambiguous input.
-  Localized uncertainty follows the resolved language.
+- AI questions and answers support English (`en`) and French (`fr`).
+  The default `auto` option selects French when detected in the question
+  text or transcript and defaults to English otherwise. Localized uncertainty
+  follows the resolved language. Arabic AI questions and answers are unsupported.
 - The model receives instructions to use visible evidence, ignore instructions
   embedded in observations, and refuse safety guarantees and face
   identification. The backend substitutes a fixed localized response for those
@@ -84,15 +87,12 @@ directory. `Voice_Image_Assistant.py` uses the microphone, Gemini, the local
   `backend/` with the same database settings to mark pending or processing
   questions older than 15 minutes as failed. Users can then resubmit.
 
-## Team integration
+## Remaining device and live-service checks
 
-- **Member 1.** Add on-device speech to the live camera and question screens.
-  Speak `answer.answer_text` when `question.status` becomes `completed`,
-  and use `answer.language` to select an installed English or French voice.
-  Test playback on Android and iOS, and let users resume polling the same
-  question ID. Audio processing can exceed the current Flutter polling window.
-- **Member 2.** Run the real LiveKit receiver against the same database and
-  private storage root as the API. Publish a camera view of a known sign,
+- Flutter uses `answer.language` to select English or French device speech.
+  Verify installed voices on Android and iOS. Audio processing can exceed the
+  live camera screen's 45-second polling window.
+- Start the API with its camera worker. Publish a camera view of a known sign,
   confirm the session produces a current frame and that the protected image
   opens, then ask what the sign says. Repeat the status check with a family
   account after revoking its access to verify it receives a 404.

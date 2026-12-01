@@ -1,8 +1,11 @@
+import asyncio
+import logging
 import os
 import re
 import sys
 import uuid
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import asdict
 from itertools import islice
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -31,19 +34,89 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import config  # Load backend/.env before importing modules that read configuration.
+try:
+    import database
+except Exception:
+    raise RuntimeError("Could not initialize the database. Check DATABASE_URL and its database driver.") from None
+
 import models, auth
 from backend.frames.authorized_frame_search import AuthorizedFrameSearchResult, search_authorized_frames
-import database
 from database import engine, get_db
 from backend.ai.ai_routes import create_ai_router
+from backend.capture.session_telemetry import ReceiverStatus, SessionTelemetry
 from backend.frames.frame_access import available_frame_path, open_private_jpeg
 from backend.frames.frame_highlights import group_highlights
 from backend.frames.frame_search import MAX_SEARCH_RESULTS
 from backend.ai.voice_routes import create_voice_router
+from backend.run_frame_worker import ConfigurationError, load_settings, run_frame_service
 
 # Apply versioned migrations with python migrate.py before serving.
 
-app = FastAPI(title="AI Vision Assistant API")
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    stop = asyncio.Event()
+    ready = asyncio.Event()
+    worker_task = None
+    ready_task = None
+    shutting_down = False
+
+    def report_worker_exit(task: asyncio.Task[None]) -> None:
+        failed = task.cancelled() or task.exception() is not None
+        if not shutting_down or failed:
+            logger.error("Camera frame worker stopped unexpectedly. Restart the API to resume capture.")
+
+    try:
+        try:
+            settings = load_settings(os.environ)
+            telemetry = SessionTelemetry(settings.max_session_duration)
+            worker_task = asyncio.create_task(
+                run_frame_service(
+                    settings=settings, session_factory=database.SessionLocal, stop=stop, ready=ready,
+                    telemetry=telemetry,
+                ),
+                name="camera-frame-worker",
+            )
+            ready_task = asyncio.create_task(ready.wait())
+            await asyncio.wait((ready_task, worker_task), return_when=asyncio.FIRST_COMPLETED)
+            if worker_task.done():
+                if not worker_task.cancelled():
+                    worker_task.result()
+                raise ConfigurationError("Worker exited before the API finished starting")
+        except ConfigurationError as exc:
+            raise RuntimeError(f"Camera frame worker startup failed: {exc}") from None
+        except Exception:
+            raise RuntimeError(
+                "Camera frame worker startup failed. Check worker settings and dependencies."
+            ) from None
+
+        application.state.frame_worker_task = worker_task
+        application.state.session_telemetry = telemetry
+        worker_task.add_done_callback(report_worker_exit)
+        yield
+    finally:
+        shutting_down = True
+        stop.set()
+        if ready_task is not None:
+            ready_task.cancel()
+            await asyncio.gather(ready_task, return_exceptions=True)
+        if worker_task is not None:
+            await asyncio.gather(worker_task, return_exceptions=True)
+        application.state.frame_worker_task = None
+        application.state.session_telemetry = None
+
+
+app = FastAPI(title="AI Vision Assistant API", lifespan=lifespan)
+
+
+@app.get("/health")
+async def health(request: Request):
+    task = getattr(request.app.state, "frame_worker_task", None)
+    if task is None or task.done():
+        raise HTTPException(503, "Camera frame worker unavailable")
+    return {"status": "ok"}
 
 # Allow CORS for React Dashboard
 app.add_middleware(
@@ -274,7 +347,10 @@ async def stop_session(session_id: str, user_id: str = Depends(auth.get_current_
 
 
 @app.get("/api/sessions/{session_id}/status")
-def session_status(session_id: str, user_id: str = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+def session_status(
+    session_id: str, request: Request, user_id: str = Depends(auth.get_current_user),
+    db: Session = Depends(get_db),
+):
     session = viewable_session(session_id, user_id, db)
     now = datetime.now(timezone.utc)
     count = 0
@@ -283,8 +359,13 @@ def session_status(session_id: str, user_id: str = Depends(auth.get_current_user
         for count, frame in enumerate(frames, start=1):
             if count == 1:
                 latest = frame.captured_at
-    return {**session_payload(session), "streaming_active": None,
-            "receiver_state": "unavailable", "saved_frame_count": count,
+    telemetry = getattr(request.app.state, "session_telemetry", None)
+    receiver = ReceiverStatus()
+    if session.status == "stopped":
+        receiver = ReceiverStatus(receiver_state="stopped", streaming_active=False)
+    elif telemetry is not None:
+        receiver = telemetry.snapshot(session_id, started_at=session.started_at, now=now)
+    return {**session_payload(session), **asdict(receiver), "saved_frame_count": count,
             "last_frame_at": utc(latest)}
 
 

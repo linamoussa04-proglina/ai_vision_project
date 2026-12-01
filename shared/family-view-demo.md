@@ -7,12 +7,12 @@ camera screen to find Family sharing and Sign out.
 
 ## Local setup (PowerShell)
 
-Run from `C:/Users/User/Desktop/ai_vision_assistant`. The current shell had none of
-DATABASE_URL, JWT_SECRET_KEY, LIVEKIT_URL, LIVEKIT_API_KEY or LIVEKIT_API_SECRET set,
-and http://127.0.0.1:8000/openapi.json was unreachable. No real stream was verified.
-The commands below provision a new local SQLite demo; they do not touch another
-project's database. Production can use a separately provisioned PostgreSQL DATABASE_URL.
-No secrets are read from movie_platform or other projects.
+Run from the repository root. The commands use a local SQLite database.
+Production can use a separately provisioned PostgreSQL database.
+
+Set the required [camera worker settings](../README.md#camera-worker) in
+`backend/.env` or the process environment before starting the API. Run a single
+API replica with one Uvicorn worker.
 
 ```powershell
 cd backend
@@ -26,7 +26,7 @@ $env:LIVEKIT_API_SECRET = [System.Net.NetworkCredential]::new('', $secretInput).
 $env:DASHBOARD_ORIGINS = 'http://localhost:5173'
 python migrate.py
 python seed_demo.py
-python -m uvicorn main:app --host 0.0.0.0 --port 8000
+python -m uvicorn main:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
 The seed command asks for a camera username/password and a different family
@@ -36,14 +36,11 @@ DEMO_FAMILY_USERNAME and DEMO_FAMILY_PASSWORD in the environment; do not commit 
 It assigns roles server-side and creates NO approved links. JWT_SECRET_KEY must be
 at least 32 characters and must stay stable across backend restarts for existing
 access tokens to remain valid. Backend configuration automatically loads backend/.env; process environment
-values take precedence. SQLite is a single-backend-process local demo option; use PostgreSQL for
-concurrent deployments (row locking protects consent/token issuance there).
+values take precedence. PostgreSQL row locking protects consent and token
+issuance. Capture still requires a single API process.
 
-There was no migration system in this checkout. `migrate.py` adds two explicit
-ledgered revisions: existing-table baseline adoption and family_links/viewer_grants.
-It never calls create_all on server startup. Existing raw-frame tables are preserved.
-Coordinate those revisions with Member 2 before applying to the shared database;
-existing baseline columns must already match models.py.
+`migrate.py` records each applied revision and is safe to rerun. See the
+[backend setup guide](../README.md#backend-setup) for the current migration list.
 
 In another terminal, from `web_dashboard`:
 
@@ -115,23 +112,21 @@ confirmed remote disconnect. A server outage cannot guarantee immediate removal.
 References: https://docs.livekit.io/frontends/reference/tokens-grants/ and
 https://docs.livekit.io/reference/other/roomservice-api/ .
 
-## Receiver boundary and checks
+## Receiver and historical demo checks
 
-The receiver and raw-image persistence remain Member 2/3-owned and absent here.
-See api-contracts.md for their single pipeline contract, one JPEG/second, private
-storage, metadata transaction, retention and cleanup requirements. A live family
-video does not require that receiver. Frame telemetry remains unavailable rather
-than inventing saved samples. Publisher-disconnected webhook/lease recovery for
-process kills and lost create responses still belongs to backend/receiver deployment.
+Family video subscribes directly to LiveKit. The API-managed receiver saves
+private JPEGs for the timeline, search, and AI evidence. Session status shows
+recent camera receipt, receiver state, and available saved frames.
+See the [current capture contract](api-contracts.md#current-capture-and-ai-pipeline).
 
-Checks performed: nine isolated backend ASGI/SQLite tests passed (real password
+For the original family-view change, nine isolated backend ASGI/SQLite tests passed (real password
 hashing/JWT verification, consent, roles, permissions, migration repeatability,
 LiveKit removal calls/cutoffs, stop/retry and media authorization). LiveKit server
 calls are mocked, so those tests do not prove remote removal or token rejection.
 Flutter widget test and pure-Dart session/mock checks passed. React TypeScript/Vite
 build passed with a bundle-size advisory. Flutter analysis has only the pre-existing
-print notice in the unused livekit_service.dart. No live backend/LiveKit/camera test
-or raw-frame persistence test has been performed.
+print notice in the unused livekit_service.dart. Those historical checks used
+mocked LiveKit and did not exercise a live camera or frame persistence.
 
 Files changed for this flow: backend/{auth,database,models,main,migrate,seed_demo}.py,
 backend/requirements.txt, backend/tests/test_streaming_contract.py;

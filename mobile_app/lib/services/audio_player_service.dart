@@ -1,21 +1,33 @@
+import 'dart:async';
+
 import 'package:audioplayers/audioplayers.dart';
 
 class AudioPlayerService {
   final AudioPlayer _player = AudioPlayer();
-  String? _currentUrl;
+  Completer<void>? _playing;
 
   Future<void> playUrl(String url) async {
-    await _player.stop();
-    _currentUrl = url;
-    await _player.play(UrlSource(url));
+    final playing = _playing = Completer<void>();
+    final subscription = _player.onPlayerComplete.listen((_) {
+      if (!playing.isCompleted) playing.complete();
+    });
+    try {
+      await _player.play(UrlSource(url));
+      await playing.future;
+    } finally {
+      await subscription.cancel();
+      _playing = null;
+    }
   }
 
   Future<void> stop() async {
-    await _player.stop();
-    _currentUrl = null;
+    try {
+      await _player.stop();
+    } finally {
+      final playing = _playing;
+      if (playing != null && !playing.isCompleted) playing.complete();
+    }
   }
-
-  String? get currentUrl => _currentUrl;
 
   Future<void> dispose() async {
     await _player.dispose();

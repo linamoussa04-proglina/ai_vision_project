@@ -77,19 +77,18 @@ unfinished temporary audio. Completed uploads remove their temporary audio.
 
 ## Voice and text questions
 
-The recording UI calls the existing client contract:
+The live camera screen uploads M4A with `language=auto`, polls for completion,
+and displays the answer. Device speech selects an installed voice using the
+resolved language. AI questions and answers support English and French.
+`auto` selects French when detected in the question text or transcript and
+defaults to English otherwise. Arabic AI questions and answers are unsupported.
 
-- The live camera screen uploads M4A with `language=auto`, polls the question
-  status, and displays or announces the answer. The text client uses
-  `POST /api/ask-text`.
-- The server provides answer text and a resolved language for device speech.
-  The current Flutter audio player plays URLs. Device TTS still needs wiring
-  on the phone. See [AI question endpoints](api-contracts.md#ai-question-endpoints).
-The older AskQuestionScreen is retained for source compatibility but is not linked
-from the camera experience. Implementing the AI pipeline requires a separately
-configured real provider and evidence receiver; no provider keys were introduced.
+The older `AskQuestionScreen` uses `POST /api/ask-text` for typed input and
+has no link from the live camera screen. The API-managed camera worker supplies
+saved JPEGs, and Gemini handles transcription and visual answers when configured.
+See [AI question endpoints](api-contracts.md#ai-question-endpoints).
 
-## Files changed
+## Historical files changed
 
 - backend/main.py; backend/tests/test_streaming_contract.py.
 - mobile_app/pubspec.yaml and pubspec.lock; lib/main.dart;
@@ -101,11 +100,11 @@ configured real provider and evidence receiver; no provider keys were introduced
 - web_dashboard/src/App.tsx, api/client.ts, styles/dashboard.css.
 - README.md; shared/api-contracts.md, family-view-demo.md, app-improvements.md.
 
-No database schema migration is needed for this update. Existing versioned
-migrations must already have been applied; `backend/migrate.py` remains idempotent.
-No secret values were copied into either client.
+The original app update introduced no schema migration. Apply the current
+versioned migrations before starting the backend. No secret values were copied
+into either client.
 
-## Checks
+## Historical checks for the original app update
 
 - Backend: `.venv/Scripts/python.exe -m unittest discover -s tests -q`: all 10
   isolated ASGI/SQLite tests pass. They cover bcrypt/JWT/login, both signup roles,

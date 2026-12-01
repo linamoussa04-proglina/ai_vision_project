@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from models import CameraSession
+from backend.capture.session_telemetry import SessionTelemetry
 
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,7 @@ async def supervise_sessions(
     clock: Callable[[], datetime],
     stop: asyncio.Event,
     retry_clock: Callable[[], float] = monotonic,
+    telemetry: SessionTelemetry | None = None,
 ) -> None:
     """Poll session state and reconcile workers until stopped.
 
@@ -120,6 +122,8 @@ async def supervise_sessions(
                     state.retry_exponent = 0
                     if state.task is None:
                         del registry[session_id]
+                        if telemetry is not None:
+                            telemetry.discard(session_id)
 
             for session_id in eligible:
                 if session_id not in registry:
@@ -137,4 +141,6 @@ async def supervise_sessions(
         try:
             await _drain_workers(registry)
         finally:
+            if telemetry is not None:
+                telemetry.clear()
             _supervisor_lock.release()

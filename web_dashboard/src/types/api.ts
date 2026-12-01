@@ -16,7 +16,9 @@ export interface Session {
   ended_at?: string | null;
   livekit_room_name?: string;
   streaming_active?: boolean | null;
-  receiver_state?: 'unavailable' | 'waiting' | 'receiving' | 'error';
+  receiver_state?: 'unavailable' | 'waiting' | 'receiving' | 'disconnected' | 'error' | 'stopped' | 'expired';
+  last_received_at?: string | null;
+  last_frame_rejection?: 'blurry' | 'near_duplicate' | 'invalid_image' | 'redaction_failed' | null;
   saved_frame_count?: number;
   last_frame_at?: string | null;
 }
