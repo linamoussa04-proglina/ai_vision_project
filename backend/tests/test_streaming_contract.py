@@ -495,7 +495,7 @@ class StreamingContract(unittest.TestCase):
         with Session() as db:
             self.assertEqual(db.query(models.User).count(), 4)
 
-    def test_mobile_pairing_and_dashboard_access_with_real_account_tokens(self):
+    def test_dashboard_request_and_mobile_owner_approval_with_real_account_tokens(self):
         main.app.dependency_overrides.clear()
         from backend.ai import ai_routes, voice_routes
 
@@ -545,19 +545,27 @@ class StreamingContract(unittest.TestCase):
             pair_path, {**camera, 'camera_username': other['username']}, form=True,
         ).status_code, 403)
         self.assertEqual(self.client.post(pair_path, {**pair_request, 'password': 'wrong'}, form=True).status_code, 401)
-        paired = self.client.post(pair_path, pair_request, form=True)
-        self.assertEqual(paired.status_code, 200)
-        link = paired.json()
+        family_identity, family_auth = sign_in('/api/dashboard/login', family)
+        requested = self.client.post(
+            '/api/family-links', {'camera_username': camera['username']}, headers=family_auth,
+        )
+        self.assertEqual(requested.status_code, 200)
+        link = requested.json()
         self.assertEqual(link['status'], 'pending')
         self.assertNotIn('access_token', link)
 
-        family_identity, family_auth = sign_in('/api/dashboard/login', family)
+        # The compatibility pairing route still resolves to the same request.
+        paired = self.client.post(pair_path, pair_request, form=True)
+        self.assertEqual(paired.status_code, 200)
+        self.assertEqual(paired.json(), link)
+        self.assertEqual(self.client.get('/api/family-links', headers=camera_auth).json(), [link])
         self.assertEqual(self.client.get('/api/family-links', headers=family_auth).json(), [link])
         self.assertEqual(self.client.get(frame_url, headers=family_auth).status_code, 404)
         self.assertEqual(self.client.post(session_url + '/viewer-token', headers=family_auth).status_code, 404)
         approve = f"/api/family-links/{link['id']}/approve"
         self.assertEqual(self.client.post(approve, headers=family_auth).status_code, 404)
         self.assertEqual(self.client.post(approve, headers=camera_auth).json()['status'], 'approved')
+        self.assertEqual(self.client.get('/api/family-links', headers=family_auth).json()[0]['status'], 'approved')
         self.assertEqual(self.client.get(
             '/api/me/linked-users', headers=family_auth,
         ).json()[0]['id'], camera_identity['user_id'])

@@ -42,9 +42,9 @@ and validates it with `/api/me` after reload. Unauthorized responses clear it.
 Closing the tab ends that persistence. Logout clears client state immediately and
 attempts the existing viewer-disconnect API.
 
-Family users can use the mobile setup form to request access by camera username.
-It checks their credentials for that request and issues no mobile session token.
-They use the same credentials to sign in to the dashboard.
+Family users can register in the mobile app and sign in to the dashboard with
+those credentials. They request access there using the camera username. Camera
+owners review requests and approve or revoke access in the mobile app.
 
 This backend has access tokens only, with the existing one-hour expiry. There is
 no refresh-token API, so this update does not invent one or extend token lifetime.

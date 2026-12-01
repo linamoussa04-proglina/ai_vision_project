@@ -7,11 +7,16 @@ for the current voice and text contracts.
 creates family accounts. Both accept JSON `username` and `password`. The server
 assigns the role and rejects extra fields. Passwords use bcrypt.
 `POST /api/mobile/login` accepts camera credentials, and
-`POST /api/dashboard/login` accepts family credentials. Mobile family setup
-posts form fields `username`, `password`, and `camera_username` to
-`POST /api/family/setup/pair`. This uses the existing consent request and
-returns its status without issuing a session token. Approval is required for
-viewing access.
+`POST /api/dashboard/login` accepts family credentials. The dashboard sends
+authenticated `POST /api/family-links` requests with JSON `camera_username`
+and polls `GET /api/family-links` for updates. The mobile camera owner uses
+that list to review requests and calls `POST /api/family-links/{id}/approve` or
+`POST /api/family-links/{id}/revoke`. Viewing requires approval.
+
+`POST /api/family/setup/pair` remains a compatibility endpoint. It accepts
+form fields `username`, `password`, and `camera_username` and returns the
+same consent request without issuing a session token. The current mobile app
+has no request-access screen.
 
 ## AI question endpoints
 

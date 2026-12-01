@@ -3,6 +3,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:ai_vision_mobile/main.dart';
 import 'package:ai_vision_mobile/api/api_client.dart';
+import 'package:ai_vision_mobile/screens/family_sharing_screen.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 void main() {
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
@@ -32,19 +35,72 @@ void main() {
     expect(find.text('Start Live Session'), findsNothing);
   });
 
-  testWidgets('Family setup opens only the pairing form', (tester) async {
-    await tester.pumpWidget(const AiVisionApp());
-    await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('Set up family sharing'));
-    await tester.tap(find.text('Set up family sharing'));
-    await tester.pumpAndSettle();
-    expect(find.text('Camera username'), findsOneWidget);
-    expect(find.text('Request access'), findsOneWidget);
-    expect(find.text('Start Live Session'), findsNothing);
-    await tester.ensureVisible(find.text('Back to sign in'));
-    await tester.tap(find.text('Back to sign in'));
-    await tester.pumpAndSettle();
-    expect(find.text('Sign in'), findsOneWidget);
+  testWidgets(
+      'Family signup creates an account and directs requests to the dashboard',
+      (tester) async {
+    final requests = <String>[];
+    await http.runWithClient(() async {
+      await tester.pumpWidget(const AiVisionApp());
+      await tester.pumpAndSettle();
+      expect(find.text('Set up family sharing'), findsNothing);
+      await tester.tap(find.text('Create an account'));
+      await tester.pumpAndSettle();
+      final accountType = find.byType(DropdownButtonFormField<String>);
+      await tester.ensureVisible(accountType);
+      await tester.tap(accountType);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Family member').last);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).first, 'new_family');
+      await tester.enterText(find.byType(TextField).last, 'sample-password');
+      await tester.ensureVisible(find.text('Create account'));
+      await tester.tap(find.text('Create account'));
+      await tester.pumpAndSettle();
+      expect(requests, ['POST /api/family/register']);
+      expect(
+          find.textContaining(
+              'Sign in to the family dashboard to request camera access'),
+          findsOneWidget);
+      expect(find.text('Camera username'), findsNothing);
+      expect(find.text('Request access'), findsNothing);
+      expect(find.text('Start Live Session'), findsNothing);
+    },
+        () => MockClient((request) async {
+              requests.add('${request.method} ${request.url.path}');
+              return http.Response('{}', 200);
+            }));
+  });
+
+  testWidgets('Owner can approve and revoke an existing family request',
+      (tester) async {
+    var status = 'pending';
+    final actions = <String>[];
+    await http.runWithClient(() async {
+      await tester.pumpWidget(const MaterialApp(home: FamilySharingScreen()));
+      await tester.pumpAndSettle();
+      expect(find.text('family: pending'), findsOneWidget);
+      await tester.tap(find.text('Approve sharing'));
+      await tester.pumpAndSettle();
+      expect(find.text('family: approved'), findsOneWidget);
+      await tester.tap(find.text('Revoke / retry'));
+      await tester.pumpAndSettle();
+      expect(find.text('family: revoked'), findsOneWidget);
+      expect(actions, ['approve', 'revoke']);
+      expect(find.text('Request access'), findsNothing);
+    },
+        () => MockClient((request) async {
+              if (request.method == 'POST') {
+                final action = request.url.pathSegments.last;
+                expect(request.url.path, '/api/family-links/link/$action');
+                actions.add(action);
+                status = action == 'approve' ? 'approved' : 'revoked';
+                return http.Response('{}', 200);
+              }
+              expect(request.url.path, '/api/family-links');
+              return http.Response(
+                  '[{"id":"link","family_username":"family","status":"$status"}]',
+                  200);
+            }));
   });
 
   testWidgets('Password visibility has explicit accessible labels',
